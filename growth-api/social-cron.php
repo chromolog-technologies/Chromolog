@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * Posts approved Instagram content when its time comes. Run every 5 minutes from Hostinger cron
+ * Posts approved content to Chromolog's social pages when its time comes. Run every 5 minutes from Hostinger cron
  * (hPanel → Advanced → Cron Jobs, schedule "every 5 minutes"):
  *   /usr/bin/php /home/u818464796/domains/chromologtechnologies.com/public_html/api/ai/social-cron.php
  * Command-line only.

@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/../src/mailer.php';
+require __DIR__ . '/../src/social.php';
 require __DIR__ . '/../src/portal/core.php';
 require __DIR__ . '/../src/portal/security.php';
 require __DIR__ . '/../src/portal/invoicing.php';

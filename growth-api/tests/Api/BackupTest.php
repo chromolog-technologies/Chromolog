@@ -82,7 +82,7 @@ final class BackupTest extends ApiTestCase
         $zip->close();
 
         [, $data] = self::call('GET', 'system/jobs', null, $admin);
-        $this->assertSame($data['offsite']['last']['file'], basename(glob(self::$workDir . '/backups/chromolog-backup-*.zip')[0] ?? ''));
+        $this->assertSame($data['offsite']['last']['file'], basename(array_slice(glob(self::$workDir . '/backups/chromolog-backup-*.zip'), -1)[0] ?? ''));
         return $admin;
     }
 

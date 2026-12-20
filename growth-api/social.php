@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * Receives approved posts from the Mac (social-media/kit/publish.mjs) and serves their media to
- * Instagram. Every request needs the X-Social-Key header, except the media files themselves,
+ * the social networks. Every request needs the X-Social-Key header, except the media files themselves,
  * whose addresses are random. The timer (social-cron.php) does the posting.
  */
 
@@ -31,7 +31,7 @@ try {
     $write = in_array($_SERVER['REQUEST_METHOD'] ?? '', ['POST', 'PUT'], true);
     $id = (string) ($_GET['id'] ?? '');
     json_response(match ([$write, (string) ($_GET['do'] ?? '')]) {
-        [false, 'check'] => social_status_summary(),
+        [false, 'check'] => ['pages' => array_map('social_problem', array_combine(array_keys(SOCIAL_PAGES), array_keys(SOCIAL_PAGES)))],
         [false, 'status'] => social_show($id),
         [false, 'insights'] => social_insights(),
         [true, 'upload'] => social_receive($id, (string) ($_GET['name'] ?? '')),

@@ -3,28 +3,48 @@
 declare(strict_types=1);
 
 /**
- * Posts approved content to Chromolog's own Instagram account, on time, through Meta's official
- * API (Instagram API with Instagram Login). Used by social.php (web) and social-cron.php (timer).
+ * Posts approved content to Chromolog's own pages, on time, through each network's official API:
+ * Instagram, Facebook and Threads (Meta) and LinkedIn. Used by social.php (web) and
+ * social-cron.php (timer).
  *
  * Everything is kept in files under chromolog-private/social/, never in the portal database:
- *   token.json            the access token as last refreshed, and when
+ *   token-<page>.json     the access token as last refreshed, and when
  *   posts/<id>/post.json  caption, time and status; media files sit beside it until posted
+ *                         (<id> is the post's folder name plus the network, one per network)
  *
  * Statuses: scheduled → publishing → posted; or cancelled, failed, missed.
  */
 
 const SOCIAL_MAX_FILE = 100 * 1024 * 1024;
-const SOCIAL_CONTAINER_HOURS = 20;   // Instagram drops prepared posts after 24 hours
+const SOCIAL_PREPARED_HOURS = 20;     // Meta drops prepared posts after 24 hours
 const SOCIAL_MISSED_AFTER = 3 * 3600; // too late to post without asking again
 const SOCIAL_MAX_ATTEMPTS = 3;
 
-/** An error whose message is safe to show (never contains the token). */
-final class SocialError extends RuntimeException
+/** The only pages this ever posts to. "account" must match what the token belongs to. */
+const SOCIAL_PAGES = [
+    'instagram' => ['name' => 'Instagram', 'account' => 'chromologtechnologies', 'token' => 'instagram_token', 'max' => 2200],
+    'facebook' => ['name' => 'Facebook', 'account' => 'Chromolog Technologies', 'token' => 'facebook_page_token', 'max' => 5000],
+    'threads' => ['name' => 'Threads', 'account' => 'chromologtechnologies', 'token' => 'threads_token', 'max' => 500],
+    'linkedin' => ['name' => 'LinkedIn', 'account' => 'Chromolog Technologies', 'token' => 'linkedin_token', 'max' => 3000],
+];
+
+/** An error whose message is safe to show (never contains a token). "unclear" = it may or may not have worked. */
+class SocialError extends RuntimeException
 {
     public function __construct(string $message, public readonly int $status = 422, public readonly bool $unclear = false)
     {
         parent::__construct($message);
     }
+}
+
+/** The network rejected the file itself: it has to be prepared again. */
+final class SocialFileError extends SocialError
+{
+}
+
+/** Nobody can tell whether the post went out. Never retried automatically. */
+final class SocialUnsure extends SocialError
+{
 }
 
 function social_dir(string $sub = ''): string
@@ -74,7 +94,7 @@ function social_locked(callable $fn, int $waitSeconds = 10): mixed
 
 function social_check_id(string $id): string
 {
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,80}$/D', $id)) {
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,100}$/D', $id)) {
         throw new SocialError('Unknown post name.');
     }
     return $id;
@@ -100,7 +120,7 @@ function social_save(array $post): array
 
 function social_delete_media(string $id): void
 {
-    foreach (glob(social_post_dir($id) . '/*.{jpg,mp4}', GLOB_BRACE) ?: [] as $f) {
+    foreach (glob(social_post_dir($id) . '/*.{jpg,mp4,pdf}', GLOB_BRACE) ?: [] as $f) {
         @unlink($f);
     }
 }
@@ -108,19 +128,25 @@ function social_delete_media(string $id): void
 /** What the approval tool may see. */
 function social_public(array $post): array
 {
-    return array_intersect_key($post, array_flip(['id', 'code', 'kind', 'due_at', 'status', 'error', 'permalink', 'posted_at', 'media_id']))
-        + ['ready' => !empty($post['container_ready'])];
+    return array_intersect_key($post, array_flip(['id', 'page', 'code', 'kind', 'due_at', 'status', 'error', 'permalink', 'posted_at']));
 }
 
-// ── Instagram API ────────────────────────────────────────────────────────────
-
-function social_token(): string
+/** Characters as the networks count them: Threads counts an emoji as its UTF-8 bytes. */
+function social_length(string $page, string $text): int
 {
-    $seed = trim((string) (config()['instagram_token'] ?? ''));
+    return mb_strlen($text) + ($page === 'threads' ? 3 * preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $text) : 0);
+}
+
+// ── Talking to the networks ──────────────────────────────────────────────────
+
+function social_token(string $page): string
+{
+    $key = SOCIAL_PAGES[$page]['token'];
+    $seed = trim((string) (config()[$key] ?? ''));
     if ($seed === '') {
-        throw new SocialError("Instagram is not connected yet: config.php has no 'instagram_token'.", 503);
+        throw new SocialError("not connected yet (config.php has no '{$key}')", 503);
     }
-    $path = social_dir() . '/token.json';
+    $path = social_dir() . "/token-{$page}.json";
     $saved = social_read_json($path);
     // A new token pasted into config.php replaces the saved one.
     if (!$saved || !hash_equals($saved['seed'], hash('sha256', $seed))) {
@@ -130,48 +156,104 @@ function social_token(): string
     return $saved['token'];
 }
 
-/** @return array decoded JSON */
-function instagram(string $method, string $path, array $params = []): array
+/**
+ * One request. $o: query, json, file [path, offset, length] with PUT, headers, auth (Bearer|OAuth|none).
+ * @return array{json: array, headers: array<string, string>}
+ */
+function social_http(string $page, string $method, string $url, array $o = []): array
 {
-    $url = rtrim(config()['instagram_api'] ?? 'https://graph.instagram.com', '/');
-    $url .= $path === '/refresh_access_token' ? $path : '/' . (config()['instagram_api_version'] ?? 'v27.0') . $path;
-    $headers = ['Accept: application/json'];
-    if ($path === '/refresh_access_token') {
-        $params['access_token'] = social_token(); // this call takes it only as a parameter
-    } else {
-        $headers[] = 'Authorization: Bearer ' . social_token();
+    $name = SOCIAL_PAGES[$page]['name'];
+    if ($base = config()['social_test_api'] ?? '') { // tests: one local server plays every network
+        $url = str_starts_with($url, $base) ? $url : $base . '/' . substr($url, 8);
+    } elseif (!preg_match('#^https://([a-z0-9-]+\.)*(instagram\.com|facebook\.com|threads\.com|linkedin\.com)/#', $url)) {
+        throw new SocialError("{$name} gave an unexpected address."); // never send a token elsewhere
     }
-    $ch = curl_init($method === 'GET' && $params ? $url . '?' . http_build_query($params) : $url);
-    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 90, CURLOPT_FOLLOWLOCATION => false]);
-    if ($method === 'POST') {
+    $headers = array_merge(['Accept: application/json'], $o['headers'] ?? []);
+    if (($o['auth'] ?? 'Bearer') !== 'none') {
+        $headers[] = 'Authorization: ' . ($o['auth'] ?? 'Bearer') . ' ' . social_token($page);
+    }
+    $ch = curl_init(empty($o['query']) ? $url : $url . '?' . http_build_query($o['query']));
+    $got = [];
+    curl_setopt_array($ch, [
+        CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 120,
+        CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$got) {
+            if (str_contains($line, ':')) {
+                [$k, $v] = explode(':', $line, 2);
+                $got[strtolower(trim($k))] = trim($v);
+            }
+            return strlen($line);
+        },
+    ]);
+    if (isset($o['json'])) {
         $headers[] = 'Content-Type: application/json';
-        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => json_encode($params, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($o['json'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+    } elseif (isset($o['file'])) {
+        [$path, $offset, $length] = $o['file'];
+        $headers[] = 'Content-Type: application/octet-stream';
+        curl_setopt($ch, CURLOPT_POSTFIELDS, (string) file_get_contents($path, false, null, $offset, $length));
+    } elseif ($method === 'POST') {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, '');
     }
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     $body = curl_exec($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     if ($body === false) {
-        throw new SocialError('No answer from Instagram.', 502, true);
+        throw new SocialError("No answer from {$name}.", 502, true);
     }
     $json = json_decode((string) $body, true);
-    if ($status >= 400 || !is_array($json) || isset($json['error'])) {
-        $e = is_array($json) ? ($json['error'] ?? []) : [];
-        $msg = $e['error_user_msg'] ?? $e['message'] ?? 'no details';
-        throw new SocialError("Instagram answered {$status}: {$msg}" . (isset($e['code']) ? " (code {$e['code']})" : ''), 502, $status >= 500 || !empty($e['is_transient']));
+    if ($status >= 400 || isset($json['error'])) {
+        $e = is_array($json['error'] ?? null) ? $json['error'] : [];
+        $msg = $e['error_user_msg'] ?? $e['message'] ?? $json['message'] ?? 'no details';
+        $code = $e['code'] ?? null;
+        throw new SocialError("{$name} answered {$status}: {$msg}" . ($code !== null ? " (code {$code})" : ''), 502,
+            $status >= 500 || $status === 408 || !empty($e['is_transient']) || in_array($code, [1, 2], true));
     }
-    return $json;
+    return ['json' => is_array($json) ? $json : [], 'headers' => $got];
 }
 
-/** The connected account. Refuses any account other than Chromolog's. */
-function instagram_account(): array
+/** Meta's three APIs share one shape. @return array decoded JSON */
+function meta(string $page, string $method, string $path, array $params = []): array
 {
-    $me = instagram('GET', '/me', ['fields' => 'user_id,username']);
-    $me = $me['data'][0] ?? $me;
-    $want = config()['instagram_username'] ?? 'chromologtechnologies';
-    if (strcasecmp((string) ($me['username'] ?? ''), $want) !== 0 || empty($me['user_id'])) {
-        throw new SocialError("The Instagram token belongs to a different account, not {$want}. Nothing will be posted.", 409);
+    $base = [
+        'instagram' => 'https://graph.instagram.com/v27.0',
+        'facebook' => 'https://graph.facebook.com/v27.0',
+        'threads' => 'https://graph.threads.com/v1.0',
+    ][$page];
+    return social_http($page, $method, $base . $path, $method === 'GET' ? ['query' => $params] : ['json' => $params])['json'];
+}
+
+function linkedin(string $method, string $path, array $o = []): array
+{
+    $o['headers'] = ['X-Restli-Protocol-Version: 2.0.0', 'Linkedin-Version: ' . (config()['linkedin_version'] ?? '202611')];
+    return social_http('linkedin', $method, 'https://api.linkedin.com/rest' . $path, $o);
+}
+
+/** The account a token belongs to. Refuses any account other than Chromolog's. @return array{id: string, name: string} */
+function social_account(string $page): array
+{
+    static $seen = [];
+    if (isset($seen[$page])) {
+        return $seen[$page];
     }
-    return $me;
+    if ($page === 'linkedin') {
+        $id = (string) (config()['linkedin_page_id'] ?? '');
+        social_token($page);
+        if (!ctype_digit($id)) {
+            throw new SocialError("not connected yet (config.php has no 'linkedin_page_id')", 503);
+        }
+        $name = linkedin('GET', "/organizations/{$id}")['json']['localizedName'] ?? '';
+    } else {
+        [$idField, $nameField] = ['instagram' => ['user_id', 'username'], 'facebook' => ['id', 'name'], 'threads' => ['id', 'username']][$page];
+        $me = meta($page, 'GET', '/me', ['fields' => "{$idField},{$nameField}"]);
+        $me = $me['data'][0] ?? $me;
+        [$id, $name] = [(string) ($me[$idField] ?? ''), (string) ($me[$nameField] ?? '')];
+    }
+    $want = SOCIAL_PAGES[$page]['account'];
+    if ($id === '' || strcasecmp(trim($name), $want) !== 0) {
+        throw new SocialError("the token belongs to a different account, not \"{$want}\". Nothing will be posted.", 409);
+    }
+    return $seen[$page] = ['id' => $id, 'name' => $name];
 }
 
 function social_media_url(array $post, string $name): string
@@ -180,72 +262,218 @@ function social_media_url(array $post, string $name): string
     return "{$base}/m/{$post['id']}/{$post['media_key']}/{$name}";
 }
 
-/** Hand the media to Instagram, which checks and prepares it. Nothing is visible on the account yet. */
+function social_file(array $post, string $name): string
+{
+    return social_post_dir($post['id']) . '/' . $name;
+}
+
+// ── Prepare: hand over the files. Nothing is visible on any page yet. ────────
+
+/** @return array what publish needs: one container, or uploaded files */
+function social_prepare_on(array $post): array
+{
+    $page = $post['page'];
+    $id = social_account($page)['id'];
+    $need = fn (array $r, string $key = 'id'): string => (string) ($r[$key] ?? throw new SocialError(SOCIAL_PAGES[$page]['name'] . ' did not return an id.', 502, true));
+    $reel = $post['kind'] === 'reel';
+    $urls = array_map(fn ($f) => social_media_url($post, $f), $post['files']);
+
+    if ($page === 'facebook') {
+        if ($reel) {
+            $video = $need(meta($page, 'POST', "/{$id}/video_reels", ['upload_phase' => 'start']), 'video_id');
+            social_http($page, 'POST', "https://rupload.facebook.com/video-upload/v27.0/{$video}", ['auth' => 'OAuth', 'headers' => ["file_url: {$urls[0]}"]]);
+            return ['video' => $video];
+        }
+        return ['photos' => array_map(fn ($u) => $need(meta($page, 'POST', "/{$id}/photos", ['url' => $u, 'published' => false])), $urls)];
+    }
+
+    if ($page === 'linkedin') {
+        $owner = "urn:li:organization:{$id}";
+        if ($reel) {
+            $path = social_file($post, $post['files'][0]);
+            $v = linkedin('POST', '/videos?action=initializeUpload', ['json' => ['initializeUploadRequest' => [
+                'owner' => $owner, 'fileSizeBytes' => filesize($path), 'uploadCaptions' => false, 'uploadThumbnail' => false]]])['json']['value'] ?? [];
+            $parts = [];
+            foreach ($v['uploadInstructions'] ?? [] as $i) {
+                $r = social_http($page, 'PUT', $i['uploadUrl'], ['file' => [$path, $i['firstByte'], $i['lastByte'] - $i['firstByte'] + 1]]);
+                $parts[] = trim($need($r['headers'], 'etag'), '"');
+            }
+            linkedin('POST', '/videos?action=finalizeUpload', ['json' => ['finalizeUploadRequest' => [
+                'video' => $need($v, 'video'), 'uploadToken' => $v['uploadToken'] ?? '', 'uploadedPartIds' => $parts]]]);
+            return ['type' => 'videos', 'urns' => [$v['video']]];
+        }
+        [$type, $key] = $post['kind'] === 'document' ? ['documents', 'document'] : ['images', 'image'];
+        $urns = [];
+        foreach ($post['files'] as $f) {
+            $v = linkedin('POST', "/{$type}?action=initializeUpload", ['json' => ['initializeUploadRequest' => ['owner' => $owner]]])['json']['value'] ?? [];
+            $path = social_file($post, $f);
+            social_http($page, 'PUT', $need($v, 'uploadUrl'), ['file' => [$path, 0, filesize($path)]]);
+            $urns[] = $need($v, $key);
+        }
+        return ['type' => $type, 'urns' => $urns];
+    }
+
+    // Instagram and Threads: "containers", checked by the network and published later.
+    $threads = $page === 'threads';
+    $create = fn (array $p): string => $need(meta($page, 'POST', "/{$id}/" . ($threads ? 'threads' : 'media'), $p));
+    $shared = $threads
+        ? ['text' => $post['caption'], 'is_made_with_ai' => true] + (empty($post['topic']) ? [] : ['topic_tag' => $post['topic']])
+        : ['caption' => $post['caption'], 'is_ai_generated' => true];
+    if ($reel) {
+        $extra = $threads ? ['media_type' => 'VIDEO'] : ['media_type' => 'REELS', 'share_to_feed' => true];
+        if (!$threads && !empty($post['cover'])) {
+            $extra['cover_url'] = social_media_url($post, $post['cover']);
+        }
+        return ['container' => $create($shared + $extra + ['video_url' => $urls[0]])];
+    }
+    $image = $threads ? ['media_type' => 'IMAGE'] : [];
+    if (count($urls) === 1) {
+        return ['container' => $create($shared + $image + ['image_url' => $urls[0]])];
+    }
+    $children = array_map(fn ($u) => $create($image + ['image_url' => $u, 'is_carousel_item' => true]), $urls);
+    foreach ($children as $child) {
+        social_wait($page, ['container' => $child], 60);
+    }
+    return ['container' => $create($shared + ['media_type' => 'CAROUSEL', 'children' => implode(',', $children)])];
+}
+
 function social_prepare(array $post): array
 {
-    $me = instagram_account();
-    $create = fn (array $p): string => (string) (instagram('POST', "/{$me['user_id']}/media", $p)['id'] ?? throw new SocialError('Instagram did not return an id.', 502, true));
-    $shared = ['caption' => $post['caption'], 'is_ai_generated' => true];
-    if ($post['kind'] === 'reel') {
-        $params = $shared + ['media_type' => 'REELS', 'video_url' => social_media_url($post, $post['files'][0]), 'share_to_feed' => true];
-        if (!empty($post['cover'])) {
-            $params['cover_url'] = social_media_url($post, $post['cover']);
-        }
-    } elseif (count($post['files']) === 1) {
-        $params = $shared + ['image_url' => social_media_url($post, $post['files'][0])];
-    } else {
-        $children = array_map(fn ($f) => $create(['image_url' => social_media_url($post, $f), 'is_carousel_item' => true]), $post['files']);
-        foreach ($children as $child) {
-            social_wait($child, 60);
-        }
-        $params = $shared + ['media_type' => 'CAROUSEL', 'children' => implode(',', $children)];
-    }
-    $post['container'] = $create($params);
-    $post['container_at'] = time();
-    $post['container_ready'] = false;
-    return social_save($post);
+    return social_save(['prepared' => social_prepare_on($post), 'prepared_at' => time()] + $post);
 }
 
-function social_container_status(string $container): string
+function social_container_status(string $page, string $container): string
 {
-    return (string) (instagram('GET', "/{$container}", ['fields' => 'status_code'])['status_code'] ?? '');
+    $field = $page === 'threads' ? 'status' : 'status_code';
+    return (string) (meta($page, 'GET', "/{$container}", ['fields' => $field])[$field] ?? '');
 }
 
-/** Wait until Instagram has finished checking a file. False when it needs more time. */
-function social_wait(string $container, int $seconds): bool
+/** Has the network finished checking the files? Throws SocialFileError when it cannot use them. */
+function social_ready(string $page, array $prepared): bool
+{
+    $states = [];
+    if (isset($prepared['container'])) {
+        $states = [social_container_status($page, $prepared['container'])];
+    } elseif (isset($prepared['video'])) {
+        $s = meta($page, 'GET', "/{$prepared['video']}", ['fields' => 'status'])['status'] ?? [];
+        $uploaded = in_array($s['uploading_phase']['status'] ?? '', ['complete', 'completed'], true) || in_array($s['video_status'] ?? '', ['upload_complete', 'ready'], true);
+        $states = [in_array($s['video_status'] ?? '', ['error', 'expired', 'upload_failed'], true) ? 'ERROR' : ($uploaded ? 'FINISHED' : '')];
+    } elseif (isset($prepared['urns'])) {
+        $states = array_map(fn ($urn) => linkedin('GET', "/{$prepared['type']}/" . rawurlencode($urn))['json']['status'] ?? '', $prepared['urns']);
+    }
+    if (array_intersect($states, ['ERROR', 'EXPIRED', 'PROCESSING_FAILED'])) {
+        throw new SocialFileError(SOCIAL_PAGES[$page]['name'] . ' could not use the file.');
+    }
+    return !array_diff($states, ['FINISHED', 'PUBLISHED', 'AVAILABLE']);
+}
+
+function social_wait(string $page, array $prepared, int $seconds): bool
 {
     $end = time() + $seconds;
-    while (true) {
-        $s = social_container_status($container);
-        if ($s === 'FINISHED' || $s === 'PUBLISHED') {
-            return true;
-        }
-        if ($s === 'ERROR' || $s === 'EXPIRED') {
-            throw new SocialError("Instagram could not use the file ({$s}).", 424);
-        }
+    while (!social_ready($page, $prepared)) {
         if (time() >= $end) {
             return false;
         }
-        sleep((int) (config()['social_poll_seconds'] ?? 5));
+        // LinkedIn allows only 100 requests a day, so ask it less often.
+        sleep((int) (config()['social_poll_seconds'] ?? ($page === 'linkedin' ? 20 : 5)));
+    }
+    return true;
+}
+
+// ── Publish ──────────────────────────────────────────────────────────────────
+
+/** LinkedIn's text format: hashtags are written as templates and other special characters are escaped. */
+function linkedin_text(string $text): string
+{
+    $out = '';
+    foreach (preg_split('/((?<![\p{L}\p{N}_])#[\p{L}\p{M}\p{N}_]+)/u', $text, -1, PREG_SPLIT_DELIM_CAPTURE) as $i => $part) {
+        $escaped = preg_replace('/[\\\\|{}@\[\]()<>#*_~]/', '\\\\$0', $i % 2 ? substr($part, 1) : $part);
+        $out .= $i % 2 ? '{hashtag|\\#|' . $escaped . '}' : $escaped;
+    }
+    return $out;
+}
+
+/** Make it public. @return string the network's id for the post ('' when it did not say) */
+function social_publish_on(array $post): string
+{
+    $page = $post['page'];
+    $id = social_account($page)['id'];
+    $p = $post['prepared'];
+    switch ($page) {
+        case 'instagram':
+            return (string) (meta($page, 'POST', "/{$id}/media_publish", ['creation_id' => $p['container']])['id'] ?? '');
+        case 'threads':
+            return (string) (meta($page, 'POST', "/{$id}/threads_publish", ['creation_id' => $p['container']])['id'] ?? '');
+        case 'facebook':
+            if (isset($p['video'])) {
+                meta($page, 'POST', "/{$id}/video_reels", ['upload_phase' => 'finish', 'video_id' => $p['video'], 'video_state' => 'PUBLISHED', 'description' => $post['caption'], 'is_ai_generated' => true]);
+                return $p['video'];
+            }
+            return (string) (meta($page, 'POST', "/{$id}/feed", ['message' => $post['caption'], 'attached_media' => array_map(fn ($f) => ['media_fbid' => $f], $p['photos'])])['id'] ?? '');
+        default:
+            $title = $post['title'] ?? '';
+            $content = count($p['urns']) > 1
+                ? ['multiImage' => ['images' => array_map(fn ($u) => ['id' => $u, 'altText' => $title], $p['urns'])]]
+                : ['media' => ['id' => $p['urns'][0]] + ($p['type'] === 'images' ? ['altText' => $title] : ['title' => $title . ($p['type'] === 'documents' ? '.pdf' : '')])];
+            return linkedin('POST', '/posts', ['json' => [
+                'author' => "urn:li:organization:{$id}", 'commentary' => linkedin_text($post['caption']), 'visibility' => 'PUBLIC',
+                'distribution' => ['feedDistribution' => 'MAIN_FEED', 'targetEntities' => [], 'thirdPartyDistributionChannels' => []],
+                'content' => $content, 'lifecycleState' => 'PUBLISHED', 'isReshareDisabledByAuthor' => false,
+            ]])['headers']['x-restli-id'] ?? '';
     }
 }
 
-function social_mark_posted(array $post, ?string $mediaId): array
+/**
+ * After a try with no clear answer: did it go out?
+ * @return string|null the post's id ('' if unknown) when it is out; null when it certainly is not
+ */
+function social_confirm(array $post): ?string
 {
-    if ($mediaId === null) {
-        // Posted, but the answer got lost: find it by its caption.
-        foreach (instagram('GET', '/' . instagram_account()['user_id'] . '/media', ['fields' => 'id,caption', 'limit' => 10])['data'] ?? [] as $m) {
-            if (trim((string) ($m['caption'] ?? '')) === trim($post['caption'])) {
-                $mediaId = (string) $m['id'];
-                break;
+    $page = $post['page'];
+    $p = $post['prepared'];
+    $sameText = function (string $path, string $field) use ($page, $post): ?string {
+        foreach (meta($page, 'GET', $path, ['fields' => "id,{$field}", 'limit' => 10])['data'] ?? [] as $m) {
+            if (trim((string) ($m[$field] ?? '')) === trim($post['caption'])) {
+                return (string) $m['id'];
             }
         }
+        return null;
+    };
+    if (isset($p['container'])) {
+        // A container can only be published once, so the network's own record decides.
+        if (social_container_status($page, $p['container']) !== 'PUBLISHED') {
+            return null;
+        }
+        $id = social_account($page)['id'];
+        return $sameText($page === 'threads' ? "/{$id}/threads" : "/{$id}/media", $page === 'threads' ? 'text' : 'caption') ?? '';
     }
+    if (isset($p['video'])) {
+        $s = meta($page, 'GET', "/{$p['video']}", ['fields' => 'status'])['status']['publishing_phase'] ?? [];
+        if (($s['publish_status'] ?? '') === 'published' || in_array($s['status'] ?? '', ['in_progress', 'complete', 'completed'], true)) {
+            return $p['video'];
+        }
+    } elseif ($page === 'facebook' && ($found = $sameText('/' . social_account($page)['id'] . '/feed', 'message')) !== null) {
+        return $found;
+    }
+    throw new SocialUnsure(SOCIAL_PAGES[$page]['name'] . ' did not confirm whether the post went out.');
+}
+
+function social_permalink(string $page, string $mediaId): ?string
+{
+    return match ($page) {
+        'linkedin' => "https://www.linkedin.com/feed/update/{$mediaId}/",
+        'facebook' => "https://www.facebook.com/{$mediaId}",
+        default => meta($page, 'GET', "/{$mediaId}", ['fields' => 'permalink'])['permalink'] ?? null,
+    };
+}
+
+function social_mark_posted(array $post, string $mediaId): array
+{
     $post = social_save(['status' => 'posted', 'media_id' => $mediaId, 'posted_at' => gmdate('c'), 'error' => null] + $post);
     social_delete_media($post['id']);
-    if ($mediaId !== null) {
+    if ($mediaId !== '') {
         try {
-            $post = social_save(['permalink' => instagram('GET', "/{$mediaId}", ['fields' => 'permalink'])['permalink'] ?? null] + $post);
+            $post = social_save(['permalink' => social_permalink($post['page'], $mediaId)] + $post);
         } catch (SocialError) {
             // The link is a nicety; the post itself is out.
         }
@@ -253,35 +481,39 @@ function social_mark_posted(array $post, ?string $mediaId): array
     return $post;
 }
 
-/** Publish one due post. Never publishes the same post twice: Instagram's own record decides. */
+function social_needs_preparing(array $post): bool
+{
+    return empty($post['prepared']) || time() - $post['prepared_at'] > SOCIAL_PREPARED_HOURS * 3600;
+}
+
+/** Publish one due post, never twice. */
 function social_publish(array $post): array
 {
     if ($post['status'] === 'publishing') {
-        // An earlier try was cut off. A prepared post can only be published once, so ask Instagram.
-        if (social_container_status($post['container']) === 'PUBLISHED') {
-            return social_mark_posted($post, null);
+        // An earlier try was cut off.
+        if (($id = social_confirm($post)) !== null) {
+            return social_mark_posted($post, $id);
         }
-    } elseif (empty($post['container']) || time() - $post['container_at'] > SOCIAL_CONTAINER_HOURS * 3600) {
+    } elseif (social_needs_preparing($post)) {
         $post = social_prepare($post);
     }
-    $me = instagram_account();
-    if (!social_wait($post['container'], 240)) {
-        throw new SocialError('Instagram is still preparing the file.', 502, true);
+    social_account($post['page']);
+    if (!social_wait($post['page'], $post['prepared'], 120)) {
+        throw new SocialError(SOCIAL_PAGES[$post['page']]['name'] . ' is still preparing the file.', 502, true);
     }
     $post = social_save(['status' => 'publishing'] + $post);
     try {
-        $id = instagram('POST', "/{$me['user_id']}/media_publish", ['creation_id' => $post['container']])['id'] ?? null;
+        return social_mark_posted($post, social_publish_on($post));
     } catch (SocialError $e) {
         if (!$e->unclear) {
-            // A clear refusal. Confirm before anything is retried.
-            if (social_container_status($post['container']) === 'PUBLISHED') {
-                return social_mark_posted($post, null);
+            // A clear refusal. Where the network keeps a record, check it before anything is retried.
+            if (isset($post['prepared']['container']) && ($id = social_confirm($post)) !== null) {
+                return social_mark_posted($post, $id);
             }
             social_save(['status' => 'scheduled'] + $post);
         }
         throw $e;
     }
-    return social_mark_posted($post, $id === null ? null : (string) $id);
 }
 
 function social_alert(string $subject, string $body): void
@@ -297,9 +529,11 @@ function social_run(): array
     return social_locked(function () {
         $log = [];
         social_write_json(social_dir() . '/timer.json', ['last_run' => time()]);
-        foreach (glob(social_dir('posts') . '/*/post.json') ?: [] as $file) {
-            $post = social_read_json($file);
+        $posts = array_map('social_read_json', glob(social_dir('posts') . '/*/post.json') ?: []);
+        usort($posts, fn ($a, $b) => strcmp($a['due_at'], $b['due_at']));
+        foreach ($posts as $post) {
             $due = strtotime($post['due_at']);
+            $what = SOCIAL_PAGES[$post['page']]['name'] . ' post';
             if (!in_array($post['status'], ['scheduled', 'publishing'], true)) {
                 if (time() - strtotime($post['updated_at']) > 7 * 86400) {
                     social_delete_media($post['id']);
@@ -312,14 +546,14 @@ function social_run(): array
             try {
                 if ($due > time()) {
                     // Coming up: have it prepared in good time, so it goes out on the minute.
-                    if (empty($post['container']) || time() - $post['container_at'] > SOCIAL_CONTAINER_HOURS * 3600) {
-                        $post = social_prepare($post);
+                    if (social_needs_preparing($post)) {
+                        social_prepare($post);
                     }
                     continue;
                 }
                 if ($post['status'] === 'scheduled' && time() - $due > SOCIAL_MISSED_AFTER) {
                     $post = social_save(['status' => 'missed', 'error' => 'The time passed while the server could not post.'] + $post);
-                    social_alert("Instagram post missed: {$post['id']}", "The planned time passed by more than 3 hours, so it was not posted. Approve it again to post it now.");
+                    social_alert("{$what} missed: {$post['id']}", 'The planned time passed by more than 3 hours, so it was not posted. Approve it again to post it now.');
                 } else {
                     $post = social_publish($post);
                 }
@@ -331,55 +565,72 @@ function social_run(): array
                     error_log('Chromolog social: ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
                 }
                 $post = ['error' => $msg, 'attempts' => ($post['attempts'] ?? 0) + ($due <= time() ? 1 : 0)] + $post;
-                // A rejected file has to be prepared again. Otherwise keep the prepared post: it can
-                // only be published once, so retrying with it can never post twice.
-                if ($post['status'] === 'scheduled' && $e instanceof SocialError && $e->status === 424) {
-                    $post['container'] = null;
+                if ($e instanceof SocialFileError && $post['status'] === 'scheduled') {
+                    $post['prepared'] = null;
                 }
-                if ( $post['attempts'] >= SOCIAL_MAX_ATTEMPTS) {
-                    $unsure = $post['status'] === 'publishing';
+                if ($e instanceof SocialUnsure || $post['attempts'] >= SOCIAL_MAX_ATTEMPTS) {
+                    $post['unsure'] = $post['status'] === 'publishing';
                     $post['status'] = 'failed';
-                    $post['unsure'] = $unsure;
-                    social_alert("Instagram post failed: {$post['id']}", $msg . "\n\n" . ($unsure
-                        ? 'Instagram did not confirm it. Look at the Instagram page before posting it again.'
+                    social_alert("{$what} failed: {$post['id']}", $msg . "\n\n" . ($post['unsure']
+                        ? 'It may or may not be on the page. Look at the page before posting it again.'
                         : 'It was not posted. Post it by hand, or fix the problem and approve it again.'));
                 }
                 social_save($post);
                 $log[$post['id']] = "{$post['status']}: {$msg}";
             }
         }
-        if ($r = social_refresh_token()) {
-            $log['token'] = $r;
+        foreach (array_keys(SOCIAL_PAGES) as $page) {
+            if ($r = social_refresh_token($page)) {
+                $log["token {$page}"] = $r;
+            }
         }
         return $log;
     }, 1);
 }
 
-/** The token lasts 60 days. Renew it weekly, so there is time to notice a problem. */
-function social_refresh_token(): ?string
+/**
+ * Instagram and Threads tokens last 60 days and are renewed weekly, so there is time to notice a
+ * problem. LinkedIn's last 60 days and cannot be renewed here, so ask for a new one in time.
+ * Facebook Page tokens made from a long-lived login do not expire.
+ */
+function social_refresh_token(string $page): ?string
 {
-    if (trim((string) (config()['instagram_token'] ?? '')) === '') {
+    $name = SOCIAL_PAGES[$page]['name'];
+    $key = SOCIAL_PAGES[$page]['token'];
+    if ($page === 'facebook' || trim((string) (config()[$key] ?? '')) === '') {
         return null;
     }
-    social_token();
-    $path = social_dir() . '/token.json';
+    social_token($page);
+    $path = social_dir() . "/token-{$page}.json";
     $t = social_read_json($path);
     $age = time() - $t['since'];
-    // Instagram renews only tokens older than a day. Until the first renewal its age is unknown, so try early.
-    if ($age < ($t['expires'] === null ? 2 : 7) * 86400 || time() - ($t['tried'] ?? 0) < 43200) {
+    $tried = time() - ($t['tried'] ?? 0);
+    if ($page === 'linkedin') {
+        if ($age < 50 * 86400 || $tried < 3 * 86400) {
+            return null;
+        }
+        social_write_json($path, ['tried' => time()] + $t);
+        social_alert('LinkedIn access is about to run out', "It lasts 60 days. Create a new token in LinkedIn's token generator and put it in config.php as '{$key}'.");
+        return 'needs a new token soon';
+    }
+    // Only tokens older than a day can be renewed. Until the first renewal the real age is unknown, so try early.
+    if ($age < ($t['expires'] === null ? 2 : 7) * 86400 || $tried < 43200) {
         return null;
     }
     try {
-        $r = instagram('GET', '/refresh_access_token', ['grant_type' => 'ig_refresh_token']);
+        [$url, $grant] = $page === 'threads'
+            ? ['https://graph.threads.com/refresh_access_token', 'th_refresh_token']
+            : ['https://graph.instagram.com/refresh_access_token', 'ig_refresh_token'];
+        $r = social_http($page, 'GET', $url, ['auth' => 'none', 'query' => ['grant_type' => $grant, 'access_token' => $t['token']]])['json'];
         if (empty($r['access_token'])) {
-            throw new SocialError('Instagram did not return a new token.', 502);
+            throw new SocialError("{$name} did not return a new token.", 502);
         }
         social_write_json($path, ['seed' => $t['seed'], 'token' => $r['access_token'], 'since' => time(), 'expires' => time() + (int) ($r['expires_in'] ?? 60 * 86400)]);
         return 'renewed';
     } catch (SocialError $e) {
         social_write_json($path, ['tried' => time()] + $t);
         if ($age > 14 * 86400 || $t['expires'] === null) {
-            social_alert('Instagram access could not be renewed', $e->getMessage() . "\n\nIf this repeats, create a new token in the Meta app and put it in config.php.");
+            social_alert("{$name} access could not be renewed", $e->getMessage() . "\n\nIf this repeats, create a new token and put it in config.php as '{$key}'.");
         }
         return 'not renewed: ' . $e->getMessage();
     }
@@ -387,18 +638,20 @@ function social_refresh_token(): ?string
 
 // ── Requests from the approval tool ──────────────────────────────────────────
 
-function social_status_summary(): array
+function social_timer_ok(): bool
 {
-    $timer = social_read_json(social_dir() . '/timer.json')['last_run'] ?? 0;
-    $out = ['timer_ok' => time() - $timer < 900, 'timer_last_run' => $timer ? gmdate('c', $timer) : null];
+    return time() - (social_read_json(social_dir() . '/timer.json')['last_run'] ?? 0) < 900;
+}
+
+/** Why a page cannot be posted to, or null when it is ready. */
+function social_problem(string $page): ?string
+{
     try {
-        $out += ['connected' => true, 'account' => instagram_account()['username']];
-        $exp = social_read_json(social_dir() . '/token.json')['expires'] ?? null;
-        $out['token_expires'] = $exp ? gmdate('c', $exp) : null;
+        social_account($page);
+        return social_timer_ok() ? null : 'the posting timer (cron job) is not running on the website';
     } catch (SocialError $e) {
-        $out += ['connected' => false, 'problem' => $e->getMessage()];
+        return $e->getMessage();
     }
-    return $out;
 }
 
 /** A post may be replaced unless it is waiting, going out, out, or possibly out. */
@@ -406,14 +659,14 @@ function social_guard_replace(string $id): void
 {
     $old = social_load($id);
     if ($old && (in_array($old['status'], ['scheduled', 'publishing', 'posted'], true) || !empty($old['unsure']))) {
-        throw new SocialError(!empty($old['unsure']) ? 'Instagram never confirmed the earlier try. Check the page by hand; this post will not be sent again.' : "This post is already {$old['status']}.", 409);
+        throw new SocialError(!empty($old['unsure']) ? 'The earlier try was never confirmed. Check the page by hand; this post will not be sent again.' : "This post is already {$old['status']}.", 409);
     }
 }
 
 function social_receive(string $id, string $name): array
 {
-    if (!preg_match('/^[a-z0-9]{1,20}\.(jpg|mp4)$/D', $name)) {
-        throw new SocialError('Only .jpg and .mp4 files are accepted.');
+    if (!preg_match('/^[a-z0-9]{1,20}\.(jpg|mp4|pdf)$/D', $name)) {
+        throw new SocialError('Only .jpg, .mp4 and .pdf files are accepted.');
     }
     return social_locked(function () use ($id, $name) {
         social_guard_replace($id);
@@ -423,10 +676,14 @@ function social_receive(string $id, string $name): array
         $size = stream_copy_to_stream($in, $out, SOCIAL_MAX_FILE + 1);
         fclose($out);
         $head = (string) file_get_contents($path, false, null, 0, 12);
-        $valid = str_ends_with($name, '.jpg') ? str_starts_with($head, "\xFF\xD8\xFF") : substr($head, 4, 4) === 'ftyp';
+        $valid = match (substr($name, -3)) {
+            'jpg' => str_starts_with($head, "\xFF\xD8\xFF"),
+            'pdf' => str_starts_with($head, '%PDF-'),
+            default => substr($head, 4, 4) === 'ftyp',
+        };
         if (!$size || $size > SOCIAL_MAX_FILE || !$valid) {
             @unlink($path);
-            throw new SocialError("{$name} did not arrive as a valid picture or video.");
+            throw new SocialError("{$name} did not arrive as a valid file.");
         }
         return ['name' => $name, 'sha256' => hash_file('sha256', $path)];
     });
@@ -435,30 +692,30 @@ function social_receive(string $id, string $name): array
 function social_schedule(array $in): array
 {
     $id = social_check_id((string) ($in['id'] ?? ''));
+    $page = (string) ($in['page'] ?? '');
+    if (!isset(SOCIAL_PAGES[$page]) || !str_ends_with($id, "-{$page}")) {
+        throw new SocialError('Unknown page.');
+    }
     $caption = trim((string) ($in['caption'] ?? ''));
     $due = strtotime((string) ($in['due_at'] ?? ''));
-    $kind = $in['kind'] ?? '';
-    $files = $in['files'] ?? [];
+    $kind = (string) ($in['kind'] ?? '');
+    $files = is_array($in['files'] ?? null) ? $in['files'] : [];
     $cover = $in['cover'] ?? null;
-    if ($caption === '' || mb_strlen($caption) > 2200 || !preg_match('/^[0-9a-f]{8}$/D', (string) ($in['code'] ?? ''))) {
+    if ($caption === '' || social_length($page, $caption) > SOCIAL_PAGES[$page]['max'] || !preg_match('/^[0-9a-f]{8}$/D', (string) ($in['code'] ?? ''))) {
         throw new SocialError('The caption or approval code is missing or not valid.');
     }
     if (!$due || $due < time() - 300 || $due > time() + 7 * 86400) {
         throw new SocialError('The time must be within the next 7 days.');
     }
-    $names = is_array($files) ? array_column($files, 'name') : [];
-    $ext = $kind === 'reel' ? 'mp4' : 'jpg';
-    if (!in_array($kind, ['reel', 'post'], true) || !$names || count($names) > ($kind === 'reel' ? 1 : 10) || array_filter($names, fn ($n) => !str_ends_with((string) $n, ".{$ext}"))) {
+    $names = array_map('strval', array_column($files, 'name'));
+    $ext = ['reel' => 'mp4', 'post' => 'jpg'] + ($page === 'linkedin' ? ['document' => 'pdf'] : []);
+    if (!isset($ext[$kind]) || !$names || count($names) > ($kind === 'post' ? 10 : 1) || array_filter($names, fn ($n) => !str_ends_with($n, ".{$ext[$kind]}"))) {
         throw new SocialError('The files do not match the kind of post.');
     }
-    $out = social_status_summary();
-    if (!$out['connected']) {
-        throw new SocialError($out['problem'], 503);
+    if ($problem = social_problem($page)) {
+        throw new SocialError($problem, 503);
     }
-    if (!$out['timer_ok']) {
-        throw new SocialError('The posting timer (cron job) is not running on the website, so the post would not go out.', 503);
-    }
-    return social_locked(function () use ($id, $caption, $due, $kind, $files, $names, $cover, $in) {
+    return social_locked(function () use ($id, $page, $caption, $due, $kind, $files, $names, $cover, $in) {
         social_guard_replace($id);
         foreach (array_merge($files, $cover ? [$cover] : []) as $f) {
             $path = social_post_dir($id) . '/' . basename((string) $f['name']);
@@ -467,10 +724,11 @@ function social_schedule(array $in): array
             }
         }
         $post = social_save([
-            'id' => $id, 'code' => $in['code'], 'kind' => $kind, 'caption' => $caption, 'files' => $names, 'cover' => $cover['name'] ?? null,
+            'id' => $id, 'page' => $page, 'code' => $in['code'], 'kind' => $kind, 'title' => trim((string) ($in['title'] ?? '')),
+            'caption' => $caption, 'topic' => trim((string) ($in['topic'] ?? '')), 'files' => $names, 'cover' => $cover['name'] ?? null,
             'due_at' => gmdate('c', $due), 'status' => 'cancelled', 'media_key' => bin2hex(random_bytes(16)), 'attempts' => 0, 'created_at' => gmdate('c'),
         ]);
-        // Let Instagram check the files now, so a problem shows up tonight and not at posting time.
+        // Hand the files over now, so a problem shows up tonight and not at posting time.
         $post = social_prepare($post);
         return social_public(social_save(['status' => 'scheduled'] + $post));
     });
@@ -479,14 +737,15 @@ function social_schedule(array $in): array
 function social_show(string $id): array
 {
     $post = social_load($id) ?? throw new SocialError('No such post on the website.', 404);
-    if ($post['status'] === 'scheduled' && empty($post['container_ready']) && !empty($post['container'])) {
-        $s = social_container_status($post['container']);
-        if ($s === 'ERROR') {
-            return ['error' => 'Instagram could not use the file.'] + social_public($post);
+    $out = social_public($post) + ['ready' => false];
+    if ($post['status'] === 'scheduled' && !empty($post['prepared'])) {
+        try {
+            $out['ready'] = social_ready($post['page'], $post['prepared']);
+        } catch (SocialFileError $e) {
+            $out['error'] = $e->getMessage();
         }
-        return ['ready' => $s === 'FINISHED'] + social_public($post);
     }
-    return social_public($post);
+    return $out;
 }
 
 function social_cancel(string $id): array
@@ -497,42 +756,53 @@ function social_cancel(string $id): array
             throw new SocialError("It cannot be cancelled: it is {$post['status']}.", 409);
         }
         social_delete_media($id);
-        return social_public(social_save(['status' => 'cancelled', 'container' => null] + $post));
+        return social_public(social_save(['status' => 'cancelled', 'prepared' => null] + $post));
     });
 }
 
-/** Numbers for the account's latest posts, however they were posted. */
+/** Numbers for the latest posts on Instagram and Threads, however they were posted. */
 function social_insights(): array
 {
-    $me = instagram_account();
-    $posts = instagram('GET', "/{$me['user_id']}/media", ['fields' => 'id,caption,media_type,permalink,timestamp,like_count,comments_count', 'limit' => 12])['data'] ?? [];
-    $problem = null;
-    foreach ($posts as &$p) {
-        $p['caption'] = mb_strimwidth(strtok((string) ($p['caption'] ?? ''), "\n") ?: '', 0, 90, '…');
-        $groups = ['views,reach,saved,shares'];
-        if ($p['media_type'] === 'VIDEO') {
-            $groups[] = 'ig_reels_avg_watch_time,reels_skip_rate';
-        }
-        foreach ($groups as $g) {
-            try {
-                foreach (instagram('GET', "/{$p['id']}/insights", ['metric' => $g])['data'] ?? [] as $m) {
-                    $p[$m['name']] = $m['total_value']['value'] ?? $m['values'][0]['value'] ?? null;
+    $setup = [
+        'instagram' => ['media', 'caption', 'id,caption,media_type,permalink,timestamp,like_count,comments_count', 'views,reach,saved,shares', 'ig_reels_avg_watch_time,reels_skip_rate'],
+        'threads' => ['threads', 'text', 'id,text,media_type,permalink,timestamp', 'views,likes,replies,reposts,quotes', null],
+    ];
+    $out = [];
+    foreach ($setup as $page => [$edge, $textField, $fields, $metrics, $videoMetrics]) {
+        $problem = null;
+        try {
+            $id = social_account($page)['id'];
+            $posts = meta($page, 'GET', "/{$id}/{$edge}", ['fields' => $fields, 'limit' => 12])['data'] ?? [];
+            foreach ($posts as &$p) {
+                $p[$textField] = mb_strimwidth(strtok((string) ($p[$textField] ?? ''), "\n") ?: '', 0, 90, '…');
+                foreach (array_filter([$metrics, ($p['media_type'] ?? '') === 'VIDEO' ? $videoMetrics : null]) as $m) {
+                    try {
+                        foreach (meta($page, 'GET', "/{$p['id']}/insights", ['metric' => $m])['data'] ?? [] as $v) {
+                            $p[$v['name']] = $v['total_value']['value'] ?? $v['values'][0]['value'] ?? null;
+                        }
+                    } catch (SocialError $e) {
+                        $problem = $e->getMessage();
+                    }
                 }
-            } catch (SocialError $e) {
-                $problem = $e->getMessage();
+                unset($p['id']);
             }
+            unset($p);
+            $out[$page] = ['posts' => $posts, 'problem' => $problem];
+            if ($page === 'instagram') {
+                $me = meta($page, 'GET', '/me', ['fields' => 'followers_count']);
+                $out[$page]['followers'] = ($me['data'][0] ?? $me)['followers_count'] ?? null;
+            }
+        } catch (SocialError $e) {
+            $out[$page] = ['posts' => [], 'problem' => $e->getMessage()];
         }
-        unset($p['id']);
     }
-    unset($p);
-    $profile = instagram('GET', '/me', ['fields' => 'followers_count,media_count']);
-    return ['followers' => ($profile['data'][0] ?? $profile)['followers_count'] ?? null, 'posts' => $posts, 'problem' => $problem];
+    return $out;
 }
 
-/** Serve one media file to Instagram. The address contains a random key and works only while the post waits. */
+/** Serve one media file to the social network. The address contains a random key and works only while the post waits. */
 function social_serve(string $id, string $key, string $name): never
 {
-    $post = preg_match('/^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,80}$/D', $id) ? social_load($id) : null;
+    $post = preg_match('/^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,100}$/D', $id) ? social_load($id) : null;
     $path = $post ? social_post_dir($id) . '/' . $name : '';
     if (!$post || !hash_equals($post['media_key'], $key) || !in_array($name, array_merge($post['files'], [$post['cover']]), true) || !is_file($path)) {
         http_response_code(404);

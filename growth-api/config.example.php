@@ -66,12 +66,17 @@ return [
     'lead_thank_you' => ['enabled' => true, 'booking_url' => '', 'whatsapp' => '+91 94002 30723'],
     'retention' => ['requests_days' => 30, 'chat_months' => 12],
 
-    // Automatic Instagram posting (social.php, social-cron.php). Leave both empty to keep it off.
+    // Automatic posting to our own pages (social.php, social-cron.php). A page stays off while its token is empty.
     // The hash comes from: node social-media/kit/publish.mjs newkey
     'social_key_hash' => '',
-    // From the Meta app: Instagram → API setup with Instagram login → Generate token.
-    // It is renewed automatically; the renewed copy is kept in chromolog-private/social/.
+    // Instagram and Threads tokens are renewed automatically (kept in chromolog-private/social/).
     'instagram_token' => '',
+    'threads_token' => '',
+    // A Page token (not a user token) for the "Chromolog Technologies" Page.
+    'facebook_page_token' => '',
+    // Needs LinkedIn's approval for the Community Management API. Lasts 60 days; an email asks for a new one.
+    'linkedin_token' => '',
+    'linkedin_page_id' => '',   // the number in the page's admin address: linkedin.com/company/<number>/admin
 
     // Guardrails
     'rate_limit_per_hour' => 30,   // messages per visitor per hour
