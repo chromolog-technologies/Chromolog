@@ -216,7 +216,8 @@ function social_http(string $page, string $method, string $url, array $o = []): 
 function meta(string $page, string $method, string $path, array $params = []): array
 {
     $base = [
-        'instagram' => 'https://graph.instagram.com/v27.0',
+        // Instagram API with Unified login (the only setup Meta offers new apps): graph.facebook.com, not graph.instagram.com.
+        'instagram' => 'https://graph.facebook.com/v27.0',
         'facebook' => 'https://graph.facebook.com/v27.0',
         'threads' => 'https://graph.threads.com/v1.0',
     ][$page];
@@ -243,8 +244,18 @@ function social_account(string $page): array
             throw new SocialError("not connected yet (config.php has no 'linkedin_page_id')", 503);
         }
         $name = linkedin('GET', "/organizations/{$id}")['json']['localizedName'] ?? '';
+    } elseif ($page === 'instagram') {
+        // The token belongs to a system user of our business portfolio; /me is that user, not the account.
+        $want = SOCIAL_PAGES[$page]['account'];
+        $found = [];
+        foreach (meta($page, 'GET', '/me/assigned_instagram_accounts', ['fields' => 'id,username'])['data'] ?? [] as $a) {
+            if (strcasecmp(trim((string) ($a['username'] ?? '')), $want) === 0) {
+                $found = $a;
+            }
+        }
+        [$id, $name] = [(string) ($found['id'] ?? ''), (string) ($found['username'] ?? '')];
     } else {
-        [$idField, $nameField] = ['instagram' => ['user_id', 'username'], 'facebook' => ['id', 'name'], 'threads' => ['id', 'username']][$page];
+        [$idField, $nameField] = ['facebook' => ['id', 'name'], 'threads' => ['id', 'username']][$page];
         $me = meta($page, 'GET', '/me', ['fields' => "{$idField},{$nameField}"]);
         $me = $me['data'][0] ?? $me;
         [$id, $name] = [(string) ($me[$idField] ?? ''), (string) ($me[$nameField] ?? '')];
@@ -589,15 +600,16 @@ function social_run(): array
 }
 
 /**
- * Instagram and Threads tokens last 60 days and are renewed weekly, so there is time to notice a
- * problem. LinkedIn's last 60 days and cannot be renewed here, so ask for a new one in time.
- * Facebook Page tokens made from a long-lived login do not expire.
+ * Threads tokens last 60 days and are renewed weekly, so there is time to notice a problem.
+ * LinkedIn's last 60 days and cannot be renewed here, so ask for a new one in time.
+ * Instagram system-user tokens (Unified login, expiry "Never") and Facebook Page tokens made from a
+ * long-lived login do not expire.
  */
 function social_refresh_token(string $page): ?string
 {
     $name = SOCIAL_PAGES[$page]['name'];
     $key = SOCIAL_PAGES[$page]['token'];
-    if ($page === 'facebook' || trim((string) (config()[$key] ?? '')) === '') {
+    if ($page === 'facebook' || $page === 'instagram' || trim((string) (config()[$key] ?? '')) === '') {
         return null;
     }
     social_token($page);
@@ -618,10 +630,7 @@ function social_refresh_token(string $page): ?string
         return null;
     }
     try {
-        [$url, $grant] = $page === 'threads'
-            ? ['https://graph.threads.com/refresh_access_token', 'th_refresh_token']
-            : ['https://graph.instagram.com/refresh_access_token', 'ig_refresh_token'];
-        $r = social_http($page, 'GET', $url, ['auth' => 'none', 'query' => ['grant_type' => $grant, 'access_token' => $t['token']]])['json'];
+        $r = social_http($page, 'GET', 'https://graph.threads.com/refresh_access_token', ['auth' => 'none', 'query' => ['grant_type' => 'th_refresh_token', 'access_token' => $t['token']]])['json'];
         if (empty($r['access_token'])) {
             throw new SocialError("{$name} did not return a new token.", 502);
         }
@@ -789,8 +798,7 @@ function social_insights(): array
             unset($p);
             $out[$page] = ['posts' => $posts, 'problem' => $problem];
             if ($page === 'instagram') {
-                $me = meta($page, 'GET', '/me', ['fields' => 'followers_count']);
-                $out[$page]['followers'] = ($me['data'][0] ?? $me)['followers_count'] ?? null;
+                $out[$page]['followers'] = meta($page, 'GET', "/{$id}", ['fields' => 'followers_count'])['followers_count'] ?? null;
             }
         } catch (SocialError $e) {
             $out[$page] = ['posts' => [], 'problem' => $e->getMessage()];

@@ -69,8 +69,9 @@ return [
     // Automatic posting to our own pages (social.php, social-cron.php). A page stays off while its token is empty.
     // The hash comes from: node social-media/kit/publish.mjs newkey
     'social_key_hash' => '',
-    // Instagram and Threads tokens are renewed automatically (kept in chromolog-private/social/).
+    // Instagram: a system-user token from Meta's "API setup with Unified login" (expiry Never). Does not expire.
     'instagram_token' => '',
+    // Threads tokens are renewed automatically (kept in chromolog-private/social/).
     'threads_token' => '',
     // A Page token (not a user token) for the "Chromolog Technologies" Page.
     'facebook_page_token' => '',
