@@ -66,6 +66,13 @@ return [
     'lead_thank_you' => ['enabled' => true, 'booking_url' => '', 'whatsapp' => '+91 94002 30723'],
     'retention' => ['requests_days' => 30, 'chat_months' => 12],
 
+    // Automatic Instagram posting (social.php, social-cron.php). Leave both empty to keep it off.
+    // The hash comes from: node social-media/kit/publish.mjs newkey
+    'social_key_hash' => '',
+    // From the Meta app: Instagram → API setup with Instagram login → Generate token.
+    // It is renewed automatically; the renewed copy is kept in chromolog-private/social/.
+    'instagram_token' => '',
+
     // Guardrails
     'rate_limit_per_hour' => 30,   // messages per visitor per hour
     'daily_message_cap' => 1500,   // total AI replies per day across all visitors

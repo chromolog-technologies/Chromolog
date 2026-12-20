@@ -14,7 +14,12 @@ if (preg_match('#^/v1/(.*)$#', $path, $m)) {
     require __DIR__ . '/v1.php';
     return true;
 }
-if (preg_match('#^/(chat|lead|careers|admin)\.php$#', $path)) {
+if (preg_match('#^/m/([a-z0-9-]+)/([0-9a-f]{32})/([a-z0-9]+\.(?:jpg|mp4))$#', $path, $m)) {
+    [, $_GET['media'], $_GET['key'], $_GET['name']] = $m;
+    require __DIR__ . '/social.php';
+    return true;
+}
+if (preg_match('#^/(chat|lead|careers|admin|social)\.php$#', $path)) {
     return false; // serve the PHP file as-is
 }
 http_response_code(403);

@@ -7,7 +7,9 @@
   RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
   # Company portal API: /api/ai/v1/<route>
   RewriteRule ^v1/(.*)$ v1.php?route=$1 [QSA,L]
-  RewriteRule ^(chat|lead|careers|admin|v1)\.php$ - [L]
+  # Media of a waiting Instagram post, fetched by Instagram: /api/ai/m/<post>/<random key>/<file>
+  RewriteRule ^m/([a-z0-9-]+)/([0-9a-f]{32})/([a-z0-9]+\.(?:jpg|mp4))$ social.php?media=$1&key=$2&name=$3 [L]
+  RewriteRule ^(chat|lead|careers|admin|v1|social)\.php$ - [L]
   RewriteRule ^ - [F,L]
 </IfModule>
 

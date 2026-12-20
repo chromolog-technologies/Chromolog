@@ -37,6 +37,16 @@ gets an email.
    `public_html/api/ai/`.
 5. **Test**: open the website chat and ask a question, then sign in at `/api/ai/admin.php`.
 
+## Automatic Instagram posting
+
+`social.php` receives approved posts, `social-cron.php` publishes them on time through Meta's Instagram API, and `src/social.php` holds the logic. Off until `social_key_hash` and `instagram_token` are set in `config.php`. Needs a cron job every 5 minutes:
+
+```
+/usr/bin/php /home/u818464796/domains/chromologtechnologies.com/public_html/api/ai/social-cron.php
+```
+
+State and media live in `chromolog-private/social/`. Only the configured account (`instagram_username`, default `chromologtechnologies`) can be posted to.
+
 ## Local development
 
 ```bash
