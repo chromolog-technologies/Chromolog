@@ -959,9 +959,7 @@ function social_insights_saved(bool $fresh): array
         return $saved;
     }
     $saved = ['at' => time(), 'pages' => social_insights()];
-    if (!array_filter(array_column($saved['pages'], 'problem'))) { // a problem is asked again next time
-        social_write_json($path, $saved);
-    }
+    social_write_json($path, $saved); // also with a problem on one page: "Refresh" asks again
     return $saved;
 }
 
@@ -969,8 +967,22 @@ function social_insights_saved(bool $fresh): array
 function social_facebook_insights(): array
 {
     $id = social_account('facebook')['id'];
-    $r = meta('facebook', 'GET', "/{$id}/published_posts", ['limit' => 12,
-        'fields' => 'message,created_time,permalink_url,shares,reactions.limit(0).summary(total_count),comments.limit(0).summary(total_count)']);
+    // Counting comments, and perhaps reactions, needs the extra permission pages_read_user_content. Without it, show the rest.
+    $fields = ['message,created_time,permalink_url,shares', 'reactions.limit(0).summary(total_count)', 'comments.limit(0).summary(total_count)'];
+    while (true) {
+        try {
+            $r = meta('facebook', 'GET', "/{$id}/published_posts", ['limit' => 12, 'fields' => implode(',', $fields)]);
+            break;
+        } catch (SocialError $e) {
+            if (!str_contains($e->getMessage(), 'pages_read_user_content')) {
+                throw $e;
+            }
+            array_pop($fields);
+            if (!$fields) {
+                throw new SocialError('Facebook needs one more permission for this: pages_read_user_content.', 502);
+            }
+        }
+    }
     return ['problem' => null, 'posts' => array_map(fn ($p) => [
         'text' => mb_strimwidth(strtok((string) ($p['message'] ?? ''), "\n") ?: '', 0, 90, '…'),
         'timestamp' => $p['created_time'] ?? null, 'permalink' => $p['permalink_url'] ?? null,

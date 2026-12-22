@@ -7,7 +7,7 @@ import { useApi, useAction, Async, Card, Table, Badge, Button, Select, Stat, Tab
 const TYPES = { VIDEO: "Reel", IMAGE: "Picture", CAROUSEL_ALBUM: "Carousel", TEXT_POST: "Text" };
 const seconds = (ms) => (ms == null ? "—" : `${(ms / 1000).toFixed(1)} s`);
 const percent = (n) => (n == null ? "—" : `${Number(n).toFixed(0)}%`);
-const sum = (posts, ...keys) => posts.reduce((t, p) => t + keys.reduce((s, k) => s + Number(p[k] || 0), 0), 0).toLocaleString("en-IN");
+const sum = (posts, ...keys) => (posts.every((p) => keys.every((k) => p[k] == null)) ? "—" : posts.reduce((t, p) => t + keys.reduce((s, k) => s + Number(p[k] || 0), 0), 0).toLocaleString("en-IN"));
 const average = (values) => {
   const known = values.filter((v) => v != null);
   return known.length ? known.reduce((a, b) => a + Number(b), 0) / known.length : null;

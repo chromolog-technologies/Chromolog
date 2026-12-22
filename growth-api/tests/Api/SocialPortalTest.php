@@ -149,6 +149,10 @@ final class SocialPortalTest extends ApiTestCase
         $this->assertSame('', $this->sent(), 'The second look uses the saved numbers.');
         self::call('GET', 'social/insights?fresh=1', null, self::$admin);
         $this->assertStringContainsString('/501/insights', $this->sent());
+
+        touch(self::$socialDir . '/no-comments'); // Meta refuses the comment counts: the rest still shows
+        $fb = self::call('GET', 'social/insights?fresh=1', null, self::$admin)[1]['pages']['facebook'];
+        $this->assertSame([null, 3, null], [$fb['problem'], $fb['posts'][0]['reactions'], $fb['posts'][0]['comments']]);
     }
 
     public function testOnlyAdminsSeeOrApprove(): void

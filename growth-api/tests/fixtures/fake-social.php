@@ -14,6 +14,8 @@ $answer = match (true) {
     $method === 'GET' && preg_match('#/(10/media|30/threads)$#', $path) === 1 => ['data' => [
         ['id' => '501', 'caption' => "Test reel\nmore", 'text' => "Test reel\nmore", 'media_type' => 'VIDEO', 'permalink' => 'https://example.test/reel', 'timestamp' => '2026-12-19T14:00:04+0000', 'like_count' => 6, 'comments_count' => 1],
         ['id' => '502', 'media_type' => 'IMAGE', 'permalink' => 'https://example.test/picture', 'timestamp' => '2026-12-21T14:00:04+0000', 'like_count' => 9, 'comments_count' => 0]]],
+    str_ends_with($path, '/published_posts') && is_file("{$dir}/no-comments") && str_contains($_GET['fields'], 'comments') => ['error' => ['message' => "This endpoint requires the 'pages_read_user_content' permission", 'code' => 10]],
+    str_ends_with($path, '/published_posts') && is_file("{$dir}/no-comments") => ['data' => [['message' => 'Test Facebook post', 'reactions' => ['summary' => ['total_count' => 3]]]]],
     str_ends_with($path, '/published_posts') => ['data' => [['message' => 'Test Facebook post', 'created_time' => '2026-12-19T14:00:04+0000', 'permalink_url' => 'https://example.test/fb',
         'reactions' => ['summary' => ['total_count' => 3]], 'comments' => ['summary' => ['total_count' => 2]], 'shares' => ['count' => 1]]]],
     ($_GET['fields'] ?? '') === 'followers_count' => ['followers_count' => 38],
