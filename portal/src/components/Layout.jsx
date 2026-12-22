@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import {
   LayoutDashboard, Users2, Building2, FileSignature, FileText, Receipt, Wallet, PiggyBank, BarChart3,
   HandCoins, FolderKanban, ClipboardCheck, NotebookPen, ListTodo, Timer, FileClock, IndianRupee,
-  UserCog, Settings, LogOut, Menu, X, UserCircle, Repeat, LifeBuoy, Workflow, ShieldCheck, Tags, PieChart, Filter,
+  UserCog, Settings, LogOut, Menu, X, UserCircle, Repeat, LifeBuoy, Workflow, ShieldCheck, Tags, PieChart, Filter, Megaphone,
 } from "lucide-react";
 import { useAuth, can, ROLE_LABELS } from "../lib/auth";
 import { BrandMark } from "./Brand";
@@ -55,6 +55,7 @@ const NAV = [
   {
     title: "Admin",
     items: [
+      { to: "/social", label: "Social media", icon: Megaphone, roles: ["__admin"] },
       { to: "/users", label: "Users & roles", icon: UserCog, roles: ["__admin"] },
       { to: "/settings", label: "Company settings", icon: Settings, roles: ["__admin"] },
       { to: "/automation", label: "Automation & backups", icon: Workflow, roles: ["__admin"] },

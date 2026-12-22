@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/src/bootstrap.php';
 require __DIR__ . '/src/mailer.php';
+require __DIR__ . '/src/social.php';
 require __DIR__ . '/src/portal/core.php';
 require __DIR__ . '/src/portal/security.php';
 require __DIR__ . '/src/portal/invoicing.php';
@@ -27,7 +28,7 @@ if (is_https()) {
 require __DIR__ . '/src/portal/jobs.php';
 
 $router = new Router();
-foreach (['people', 'crm', 'sales', 'invoices', 'accounting', 'projects', 'recurring', 'tickets', 'system'] as $module) {
+foreach (['people', 'crm', 'sales', 'invoices', 'accounting', 'projects', 'recurring', 'tickets', 'social', 'system'] as $module) {
     require __DIR__ . "/src/portal/routes/{$module}.php";
 }
 
@@ -42,6 +43,8 @@ try {
     }
     json_response($router->dispatch($method, $route));
 } catch (ApiError $e) {
+    json_response(['error' => $e->getMessage()], $e->status);
+} catch (SocialError $e) {
     json_response(['error' => $e->getMessage()], $e->status);
 } catch (PDOException | RuntimeException $e) {
     if ($problem = database_problem($e)) {

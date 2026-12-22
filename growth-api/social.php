@@ -36,6 +36,7 @@ try {
         [false, 'insights'] => social_insights(),
         [true, 'upload'] => social_receive($id, (string) ($_GET['name'] ?? '')),
         [true, 'schedule'] => social_schedule((array) json_decode((string) file_get_contents('php://input'), true)),
+        [true, 'submit'] => social_submit((array) json_decode((string) file_get_contents('php://input'), true)),
         [true, 'cancel'] => social_cancel($id),
         default => throw new SocialError('Unknown request.', 404),
     });

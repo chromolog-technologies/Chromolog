@@ -37,6 +37,8 @@ import Users from "./pages/admin/Users";
 import CompanySettings from "./pages/admin/CompanySettings";
 import Profile from "./pages/Profile";
 import ForcePasswordChange from "./pages/ForcePasswordChange";
+import SocialPosts from "./pages/social/SocialPosts";
+import SocialPostDetail from "./pages/social/SocialPostDetail";
 import SecurityLog from "./pages/admin/SecurityLog";
 
 function RequireAuth({ children }) {
@@ -117,6 +119,8 @@ export default function App() {
               <Route path="my/report" element={<MyReport />} />
               <Route path="my/earnings" element={<Only roles="admin"><MyEarnings /></Only>} />
 
+              <Route path="social" element={<Only roles="admin"><SocialPosts /></Only>} />
+              <Route path="social/:name" element={<Only roles="admin"><SocialPostDetail /></Only>} />
               <Route path="users" element={<Only roles="admin"><Users /></Only>} />
               <Route path="settings" element={<Only roles="admin"><CompanySettings /></Only>} />
               <Route path="automation" element={<Only roles="admin"><Automation /></Only>} />

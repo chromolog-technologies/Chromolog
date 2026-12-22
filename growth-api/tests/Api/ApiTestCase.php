@@ -20,6 +20,8 @@ abstract class ApiTestCase extends TestCase
 
     protected static string $googleUrl = '';
     protected static string $googleDir = '';
+    protected static string $socialDir = '';
+    protected const SOCIAL_KEY = 'social-test-key';
 
     protected static string $baseUrl = '';
     protected static string $workDir = '';
@@ -51,6 +53,9 @@ abstract class ApiTestCase extends TestCase
         mkdir(self::$workDir . '/uploads', 0700, true);
         self::$googleDir = self::$workDir . '/google';
         mkdir(self::$googleDir, 0700, true);
+        self::$socialDir = self::$workDir . '/fake-social';
+        mkdir(self::$socialDir, 0700, true);
+        $socialPort = self::freePort();
         $port = self::freePort();
         $googlePort = self::freePort();
         self::$baseUrl = "http://127.0.0.1:{$port}";
@@ -74,6 +79,9 @@ abstract class ApiTestCase extends TestCase
                 'api_url' => self::$googleUrl . '/drive/v3', 'upload_url' => self::$googleUrl . '/upload/drive/v3',
             ],
             'lead_thank_you' => ['enabled' => true, 'booking_url' => 'https://cal.example.test/chromolog', 'whatsapp' => '+91 00000 00000'],
+            // LinkedIn is left out on purpose: a page that is not connected.
+            'social_key_hash' => hash('sha256', self::SOCIAL_KEY), 'social_test_api' => "http://127.0.0.1:{$socialPort}", 'social_poll_seconds' => 0,
+            'instagram_token' => 'ig-test', 'facebook_page_token' => 'fb-test', 'threads_token' => 'th-test',
             'allowed_origins' => [],
             'timezone' => 'Asia/Kolkata',
             'rate_limit_per_hour' => 1000,
@@ -83,6 +91,7 @@ abstract class ApiTestCase extends TestCase
 
         self::startServer($port, dirname(__DIR__, 2), 'dev-router.php', ['CHROMOLOG_CONFIG' => self::$workDir . '/config.php']);
         self::startServer($googlePort, dirname(__DIR__) . '/fixtures', 'fake-google.php', ['FAKE_GOOGLE_DIR' => self::$googleDir]);
+        self::startServer($socialPort, dirname(__DIR__) . '/fixtures', 'fake-social.php', ['FAKE_SOCIAL_DIR' => self::$socialDir]);
     }
 
     private static function startServer(int $port, string $root, string $router, array $env): void

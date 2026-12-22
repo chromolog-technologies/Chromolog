@@ -45,6 +45,8 @@ gets an email.
 /usr/bin/php /home/u818464796/domains/chromologtechnologies.com/public_html/api/ai/social-cron.php
 ```
 
+Admins review, approve and cancel posts in the portal (Admin → Social media, `src/portal/routes/social.php`). Nothing is published without an approval of that exact version, in the portal or through the Mac tool.
+
 State and media live in `chromolog-private/social/`. Only the accounts listed in `SOCIAL_PAGES` (`src/social.php`) can be posted to.
 
 ## Local development
@@ -74,7 +76,7 @@ apps must build, lint must pass, and these tests must pass. Nothing is uploaded 
 - `tests/Api/`: starts the real API against an empty MySQL/MariaDB database and checks sign-in,
   invites, what each role may see, invoice numbering and GST, that issued invoices can't be
   deleted (by the app or the database), that website leads arrive, the sales funnel report, the
-  "why was it lost" rule, the daily clean-up of old chats, and the database-protection retry.
+  "why was it lost" rule, the daily clean-up of old chats, the database-protection retry, and that social posts go out only after approval.
 
 Run them locally (the database name must end in `_test`, because the tests empty it):
 

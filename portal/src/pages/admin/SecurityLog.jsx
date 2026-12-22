@@ -17,6 +17,8 @@ const EVENTS = {
   role_changed: ["Role changed", "brand"],
   api_key_created: ["API key created", "slate"],
   api_key_revoked: ["API key revoked", "slate"],
+  social_approved: ["Social post approved", "green"],
+  social_cancelled: ["Social post cancelled", "slate"],
 };
 
 export default function SecurityLog() {

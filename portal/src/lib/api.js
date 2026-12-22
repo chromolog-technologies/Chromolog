@@ -2,7 +2,7 @@
 // ever stored where page scripts could read it. Every request sends X-Portal-Request, which the
 // server requires on cookie requests that change data (protection against cross-site forgery).
 
-const API = import.meta.env.VITE_PORTAL_API || "/api/ai/v1";
+export const API = import.meta.env.VITE_PORTAL_API || "/api/ai/v1";
 
 export class ApiError extends Error {
   constructor(message, status) {

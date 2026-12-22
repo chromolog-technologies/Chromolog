@@ -153,6 +153,7 @@ const STATUS_TONES = {
   todo: "slate", in_progress: "blue", review: "amber", done: "green",
   low: "slate", medium: "blue", high: "amber", urgent: "red",
   pending: "amber", approved: "green",
+  changes: "brand", scheduled: "blue", publishing: "blue", posted: "green", failed: "red", missed: "red", manual: "amber",
 };
 
 export function Badge({ children, tone, status }) {

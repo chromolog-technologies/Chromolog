@@ -13,6 +13,8 @@ declare(strict_types=1);
  *                         (<id> is the post's folder name plus the network, one per network)
  *
  * Statuses: scheduled → publishing → posted; or cancelled, failed, missed.
+ * Posts sent to the portal for approval start as review (or changes, when the admin asked for changes) and
+ * become scheduled when approved, or manual when that page is not connected and a person posts it by hand.
  */
 
 const SOCIAL_MAX_FILE = 100 * 1024 * 1024;
@@ -128,7 +130,7 @@ function social_delete_media(string $id): void
 /** What the approval tool may see. */
 function social_public(array $post): array
 {
-    return array_intersect_key($post, array_flip(['id', 'page', 'code', 'kind', 'due_at', 'status', 'error', 'permalink', 'posted_at']));
+    return array_intersect_key($post, array_flip(['id', 'page', 'code', 'kind', 'due_at', 'status', 'error', 'permalink', 'posted_at', 'note', 'approved_by']));
 }
 
 /** Characters as the networks count them: Threads counts an emoji as its UTF-8 bytes. */
@@ -527,6 +529,24 @@ function social_publish(array $post): array
     }
 }
 
+/**
+ * A post approved in the portal has not been handed to the network yet. Do that once, well before its time,
+ * and see whether the network accepts the files, so a problem shows up early.
+ */
+function social_check_early(array $post): void
+{
+    if ($post['status'] !== 'scheduled') {
+        return;
+    }
+    if (empty($post['prepared'])) {
+        if (empty($post['early'])) {
+            social_prepare(social_save(['early' => true] + $post));
+        }
+    } elseif (empty($post['checked']) && social_ready($post['page'], $post['prepared'])) {
+        social_save(['checked' => true, 'error' => null] + $post);
+    }
+}
+
 function social_alert(string $subject, string $body): void
 {
     if (!send_team_email($subject, $body)) {
@@ -551,10 +571,11 @@ function social_run(): array
                 }
                 continue;
             }
-            if ($due > time() + 1800) {
-                continue;
-            }
             try {
+                if ($due > time() + 1800) {
+                    social_check_early($post);
+                    continue;
+                }
                 if ($due > time()) {
                     // Coming up: have it prepared in good time, so it goes out on the minute.
                     if (social_needs_preparing($post)) {
@@ -585,6 +606,9 @@ function social_run(): array
                     social_alert("{$what} failed: {$post['id']}", $msg . "\n\n" . ($post['unsure']
                         ? 'It may or may not be on the page. Look at the page before posting it again.'
                         : 'It was not posted. Post it by hand, or fix the problem and approve it again.'));
+                }
+                if ($due > time() + 1800 && ($e instanceof SocialFileError || empty($post['prepared']))) {
+                    social_alert("{$what} has a problem: {$post['id']}", $msg . "\n\nIt is approved but not posted yet. The website tries again 30 minutes before its time. If the file is the problem, cancel it in the portal and ask for a new version.");
                 }
                 social_save($post);
                 $log[$post['id']] = "{$post['status']}: {$msg}";
@@ -698,7 +722,8 @@ function social_receive(string $id, string $name): array
     });
 }
 
-function social_schedule(array $in): array
+/** Check what the Mac sent. $lateBy: how many seconds the planned time may already have passed. */
+function social_validate(array $in, int $lateBy): array
 {
     $id = social_check_id((string) ($in['id'] ?? ''));
     $page = (string) ($in['page'] ?? '');
@@ -713,7 +738,7 @@ function social_schedule(array $in): array
     if ($caption === '' || social_length($page, $caption) > SOCIAL_PAGES[$page]['max'] || !preg_match('/^[0-9a-f]{8}$/D', (string) ($in['code'] ?? ''))) {
         throw new SocialError('The caption or approval code is missing or not valid.');
     }
-    if (!$due || $due < time() - 300 || $due > time() + 7 * 86400) {
+    if (!$due || $due < time() - $lateBy || $due > time() + 7 * 86400) {
         throw new SocialError('The time must be within the next 7 days.');
     }
     $names = array_map('strval', array_column($files, 'name'));
@@ -721,26 +746,182 @@ function social_schedule(array $in): array
     if (!isset($ext[$kind]) || !$names || count($names) > ($kind === 'post' ? 10 : 1) || array_filter($names, fn ($n) => !str_ends_with($n, ".{$ext[$kind]}"))) {
         throw new SocialError('The files do not match the kind of post.');
     }
-    if ($problem = social_problem($page)) {
+    $sums = [];
+    foreach (array_merge($files, $cover ? [$cover] : []) as $f) {
+        $sums[basename((string) $f['name'])] = (string) ($f['sha256'] ?? '');
+    }
+    return [
+        'id' => $id, 'page' => $page, 'code' => $in['code'], 'kind' => $kind, 'title' => trim((string) ($in['title'] ?? '')),
+        'caption' => $caption, 'topic' => trim((string) ($in['topic'] ?? '')), 'files' => $names, 'cover' => $cover['name'] ?? null,
+        'sha256' => $sums, 'due_at' => gmdate('c', $due), 'media_key' => bin2hex(random_bytes(16)), 'attempts' => 0, 'created_at' => gmdate('c'),
+    ];
+}
+
+/** The stored files must be exactly the ones that were shown for approval. */
+function social_check_files(array $post): void
+{
+    foreach ($post['sha256'] as $name => $sha256) {
+        $path = social_file($post, $name);
+        if (!is_file($path) || !hash_equals(hash_file('sha256', $path), $sha256)) {
+            throw new SocialError("{$name} is missing or differs from the approved file.", 409);
+        }
+    }
+}
+
+function social_schedule(array $in): array
+{
+    $post = social_validate($in, 300);
+    if ($problem = social_problem($post['page'])) {
         throw new SocialError($problem, 503);
     }
-    return social_locked(function () use ($id, $page, $caption, $due, $kind, $files, $names, $cover, $in) {
-        social_guard_replace($id);
-        foreach (array_merge($files, $cover ? [$cover] : []) as $f) {
-            $path = social_post_dir($id) . '/' . basename((string) $f['name']);
-            if (!is_file($path) || !hash_equals(hash_file('sha256', $path), (string) $f['sha256'])) {
-                throw new SocialError("{$f['name']} is missing or differs from the approved file.");
-            }
-        }
-        $post = social_save([
-            'id' => $id, 'page' => $page, 'code' => $in['code'], 'kind' => $kind, 'title' => trim((string) ($in['title'] ?? '')),
-            'caption' => $caption, 'topic' => trim((string) ($in['topic'] ?? '')), 'files' => $names, 'cover' => $cover['name'] ?? null,
-            'due_at' => gmdate('c', $due), 'status' => 'cancelled', 'media_key' => bin2hex(random_bytes(16)), 'attempts' => 0, 'created_at' => gmdate('c'),
-        ]);
+    return social_locked(function () use ($post) {
+        social_guard_replace($post['id']);
+        social_check_files($post);
         // Hand the files over now, so a problem shows up tonight and not at posting time.
-        $post = social_prepare($post);
+        $post = social_prepare(social_save(['status' => 'cancelled'] + $post));
         return social_public(social_save(['status' => 'scheduled'] + $post));
     });
+}
+
+/** Put a post in the portal for approval. Nothing goes to any network. */
+function social_submit(array $in): array
+{
+    $post = social_validate($in, 86400);
+    return social_locked(function () use ($post) {
+        social_guard_replace($post['id']);
+        social_check_files($post);
+        return social_public(social_save(['status' => 'review'] + $post));
+    });
+}
+
+// ── The portal's Social media page ───────────────────────────────────────────
+
+const SOCIAL_WAITING = ['review', 'changes'];
+
+/** Has this page been given its access token? (Says nothing about whether the token works.) */
+function social_has_token(string $page): bool
+{
+    return trim((string) (config()[SOCIAL_PAGES[$page]['token']] ?? '')) !== ''
+        && ($page !== 'linkedin' || ctype_digit((string) (config()['linkedin_page_id'] ?? '')));
+}
+
+/** One day's post: the same content on up to four pages. @return array<string, array> page => post */
+function social_package(string $package): array
+{
+    $posts = [];
+    foreach (array_keys(SOCIAL_PAGES) as $page) {
+        if ($post = social_load("{$package}-{$page}")) {
+            $posts[$page] = $post;
+        }
+    }
+    return $posts ?: throw new SocialError('No such post on the website.', 404);
+}
+
+/** What the portal shows for one day's post. */
+function social_package_view(string $package): array
+{
+    $posts = social_package($package);
+    $out = [];
+    foreach ($posts as $page => $post) {
+        $has = fn (?string $f): bool => $f !== null && is_file(social_file($post, $f));
+        $out[] = social_public($post) + [
+            'name' => SOCIAL_PAGES[$page]['name'], 'caption' => $post['caption'], 'topic' => $post['topic'] ?? '',
+            'files' => array_values(array_filter($post['files'], $has)), 'cover' => $has($post['cover'] ?? null) ? $post['cover'] : null,
+            'past' => strtotime($post['due_at']) < time(), 'connected' => social_has_token($page), 'unsure' => !empty($post['unsure']),
+        ];
+    }
+    $waiting = array_filter($posts, fn ($p) => in_array($p['status'], SOCIAL_WAITING, true));
+    $codes = array_unique(array_column($waiting, 'code'));
+    return [
+        'package' => $package, 'date' => substr($package, 0, 10), 'title' => reset($posts)['title'] ?? '', 'posts' => $out,
+        'waiting' => count($waiting),
+        // Several codes: the Mac is halfway through sending a new version.
+        'code' => count($codes) === 1 ? reset($codes) : null,
+    ];
+}
+
+/** Every post on the website, newest first. */
+function social_packages(): array
+{
+    $names = [];
+    foreach (glob(social_dir('posts') . '/*/post.json') ?: [] as $f) {
+        $names[preg_replace('/-(' . implode('|', array_keys(SOCIAL_PAGES)) . ')$/D', '', basename(dirname($f)))] = true;
+    }
+    krsort($names);
+    return array_map('social_package_view', array_map('strval', array_slice(array_keys($names), 0, 100)));
+}
+
+/**
+ * Approve exactly the version with this code. Connected pages are scheduled; pages without a token become
+ * "post by hand". A page whose time has passed is left waiting unless $late (then it goes out within minutes).
+ * @return array{results: array<string, string>} page name => what happened
+ */
+function social_approve(string $package, string $code, bool $late, string $by): array
+{
+    $problems = [];
+    foreach (social_package($package) as $page => $post) {
+        if (in_array($post['status'], SOCIAL_WAITING, true) && social_has_token($page)) {
+            $problems[$page] = social_problem($page);
+        }
+    }
+    return social_locked(function () use ($package, $code, $late, $by, $problems) {
+        $waiting = array_filter(social_package($package), fn ($p) => in_array($p['status'], SOCIAL_WAITING, true));
+        if (!$waiting) {
+            throw new SocialError('Nothing here is waiting for approval.', 409);
+        }
+        foreach ($waiting as $post) {
+            if (!hash_equals($post['code'], $code)) {
+                throw new SocialError('This post changed after you opened it. Reload the page and look at the new version.', 409);
+            }
+            social_check_files($post);
+        }
+        $results = [];
+        foreach ($waiting as $page => $post) {
+            $name = SOCIAL_PAGES[$page]['name'];
+            $approved = ['approved_by' => $by, 'approved_at' => gmdate('c'), 'note' => null, 'error' => null];
+            $past = strtotime($post['due_at']) < time();
+            if (!social_has_token($page)) {
+                social_save(['status' => 'manual'] + $approved + $post);
+                $results[$name] = 'not connected, post it by hand';
+            } elseif ($problem = $problems[$page] ?? null) {
+                $results[$name] = "not scheduled: {$problem}";
+            } elseif ($past && !$late) {
+                $results[$name] = 'not scheduled: its time has passed';
+            } else {
+                social_save(['status' => 'scheduled', 'due_at' => $past ? gmdate('c') : $post['due_at'], 'attempts' => 0] + $approved + $post);
+                $results[$name] = $past ? 'goes out in the next few minutes' : 'scheduled';
+            }
+        }
+        return ['results' => $results];
+    });
+}
+
+/** Ask for a new version. The note is read back by the Mac tool ("status"). */
+function social_request_changes(string $package, string $note, string $by): void
+{
+    $note = trim($note);
+    if ($note === '' || mb_strlen($note) > 2000) {
+        throw new SocialError('Write what should change (up to 2,000 characters).');
+    }
+    social_locked(function () use ($package, $note, $by) {
+        $waiting = array_filter(social_package($package), fn ($p) => in_array($p['status'], SOCIAL_WAITING, true));
+        if (!$waiting) {
+            throw new SocialError('Nothing here is waiting for approval. Cancel the scheduled posts first.', 409);
+        }
+        foreach ($waiting as $post) {
+            social_save(['status' => 'changes', 'note' => $note, 'note_by' => $by] + $post);
+        }
+    });
+}
+
+/** Show one file to a signed-in admin. */
+function social_preview(string $package, string $page, string $name): never
+{
+    $post = social_package($package)[$page] ?? throw new SocialError('No such post on the website.', 404);
+    if (!in_array($name, array_merge($post['files'], [$post['cover']]), true) || !is_file(social_file($post, $name))) {
+        throw new SocialError('This file is no longer on the website.', 404);
+    }
+    social_send_file(social_file($post, $name));
 }
 
 function social_show(string $id): array
@@ -761,7 +942,7 @@ function social_cancel(string $id): array
 {
     return social_locked(function () use ($id) {
         $post = social_load($id) ?? throw new SocialError('No such post on the website.', 404);
-        if ($post['status'] !== 'scheduled') {
+        if (!in_array($post['status'], ['scheduled', ...SOCIAL_WAITING], true)) {
             throw new SocialError("It cannot be cancelled: it is {$post['status']}.", 409);
         }
         social_delete_media($id);
@@ -769,7 +950,36 @@ function social_cancel(string $id): array
     });
 }
 
-/** Numbers for the latest posts on Instagram and Threads, however they were posted. */
+/** The same numbers, kept for 15 minutes: asking the networks takes a while. */
+function social_insights_saved(bool $fresh): array
+{
+    $path = social_dir() . '/insights.json';
+    $saved = social_read_json($path);
+    if (!$fresh && $saved && time() - $saved['at'] < 900) {
+        return $saved;
+    }
+    $saved = ['at' => time(), 'pages' => social_insights()];
+    if (!array_filter(array_column($saved['pages'], 'problem'))) { // a problem is asked again next time
+        social_write_json($path, $saved);
+    }
+    return $saved;
+}
+
+/** Facebook: what the Page token may read about each post (Meta gives no views or reach this way). */
+function social_facebook_insights(): array
+{
+    $id = social_account('facebook')['id'];
+    $r = meta('facebook', 'GET', "/{$id}/published_posts", ['limit' => 12,
+        'fields' => 'message,created_time,permalink_url,shares,reactions.limit(0).summary(total_count),comments.limit(0).summary(total_count)']);
+    return ['problem' => null, 'posts' => array_map(fn ($p) => [
+        'text' => mb_strimwidth(strtok((string) ($p['message'] ?? ''), "\n") ?: '', 0, 90, '…'),
+        'timestamp' => $p['created_time'] ?? null, 'permalink' => $p['permalink_url'] ?? null,
+        'reactions' => $p['reactions']['summary']['total_count'] ?? null, 'comments' => $p['comments']['summary']['total_count'] ?? null,
+        'shares' => $p['shares']['count'] ?? 0,
+    ], $r['data'] ?? [])];
+}
+
+/** Numbers for the latest posts on Instagram, Threads and Facebook, however they were posted. */
 function social_insights(): array
 {
     $setup = [
@@ -804,6 +1014,11 @@ function social_insights(): array
             $out[$page] = ['posts' => [], 'problem' => $e->getMessage()];
         }
     }
+    try {
+        $out['facebook'] = social_facebook_insights();
+    } catch (SocialError $e) {
+        $out['facebook'] = ['posts' => [], 'problem' => $e->getMessage()];
+    }
     return $out;
 }
 
@@ -816,6 +1031,12 @@ function social_serve(string $id, string $key, string $name): never
         http_response_code(404);
         exit;
     }
+    social_send_file($path);
+}
+
+/** Send a media file, in parts when asked (video players need that). */
+function social_send_file(string $path): never
+{
     $size = filesize($path);
     [$from, $to] = [0, $size - 1];
     if (preg_match('/^bytes=(\d*)-(\d*)$/D', $_SERVER['HTTP_RANGE'] ?? '', $m) && ($m[1] !== '' || $m[2] !== '')) {
@@ -829,7 +1050,7 @@ function social_serve(string $id, string $key, string $name): never
         http_response_code(206);
         header("Content-Range: bytes {$from}-{$to}/{$size}");
     }
-    header('Content-Type: ' . (str_ends_with($name, '.mp4') ? 'video/mp4' : 'image/jpeg'));
+    header('Content-Type: ' . (['mp4' => 'video/mp4', 'pdf' => 'application/pdf'][substr($path, -3)] ?? 'image/jpeg'));
     header('Content-Length: ' . ($to - $from + 1));
     header('Accept-Ranges: bytes');
     header('Cache-Control: no-store');
