@@ -37,12 +37,12 @@ final class SocialPortalTest extends ApiTestCase
         $this->assertSame(200, $status, json_encode($data));
     }
 
-    private function submit(string $package, int $due, string $code = 'aaaaaaaa', array $pages = ['instagram', 'facebook', 'threads', 'linkedin']): void
+    private function submit(string $package, int $due, string $code = 'aaaaaaaa', array $pages = ['instagram', 'facebook', 'threads', 'linkedin'], bool $ai = true): void
     {
         foreach ($pages as $page) {
             $content = self::JPG . $code;
             $this->upload($package, $page, $content);
-            [$status, $data] = $this->mac('submit', [], json_encode(['id' => "{$package}-{$page}", 'page' => $page, 'code' => $code, 'kind' => 'post', 'title' => 'Test post',
+            [$status, $data] = $this->mac('submit', [], json_encode(['id' => "{$package}-{$page}", 'page' => $page, 'code' => $code, 'kind' => 'post', 'title' => 'Test post', 'ai' => $ai,
                 'caption' => "Caption {$code}", 'due_at' => gmdate('c', $due), 'files' => [['name' => '01.jpg', 'sha256' => hash('sha256', $content)]]]));
             $this->assertSame(200, $status, json_encode($data));
             $this->assertSame('review', $data['status']);
@@ -133,6 +133,18 @@ final class SocialPortalTest extends ApiTestCase
         $post = self::call('GET', "social/posts/{$p}", null, self::$admin)[1]['post']['posts'][0];
         $this->assertStringContainsString('could not use the file', $post['error']);
         $this->assertSame(1, substr_count((string) file_get_contents(self::$workDir . '/mail.log'), "has a problem: {$p}"));
+    }
+
+    public function testRealFootageIsNotLabelledAsAi(): void
+    {
+        foreach (['2026-01-06-ai' => true, '2026-01-07-real' => false] as $p => $ai) {
+            file_put_contents(self::$socialDir . '/requests.log', '');
+            $this->submit($p, time() + 5 * 3600, 'eeeeeeee', ['instagram', 'threads'], $ai);
+            self::call('POST', "social/posts/{$p}/approve", ['code' => 'eeeeeeee'], self::$admin);
+            $this->cron();
+            $this->assertSame($ai ? 1 : 0, substr_count($this->sent(), '"is_ai_generated":true'));
+            $this->assertSame($ai ? 1 : 0, substr_count($this->sent(), '"is_made_with_ai":true'));
+        }
     }
 
     public function testInsightsAreShownAndKeptForAWhile(): void

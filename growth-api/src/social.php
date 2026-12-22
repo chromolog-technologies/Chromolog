@@ -329,9 +329,10 @@ function social_prepare_on(array $post): array
     // Instagram and Threads: "containers", checked by the network and published later.
     $threads = $page === 'threads';
     $create = fn (array $p): string => $need(meta($page, 'POST', "/{$id}/" . ($threads ? 'threads' : 'media'), $p));
+    $ai = $post['ai'] ?? true;
     $shared = $threads
-        ? ['text' => $post['caption'], 'is_made_with_ai' => true] + (empty($post['topic']) ? [] : ['topic_tag' => $post['topic']])
-        : ['caption' => $post['caption'], 'is_ai_generated' => true];
+        ? ['text' => $post['caption']] + ($ai ? ['is_made_with_ai' => true] : []) + (empty($post['topic']) ? [] : ['topic_tag' => $post['topic']])
+        : ['caption' => $post['caption']] + ($ai ? ['is_ai_generated' => true] : []);
     if ($reel) {
         $extra = $threads ? ['media_type' => 'VIDEO'] : ['media_type' => 'REELS', 'share_to_feed' => true];
         if (!$threads && !empty($post['cover'])) {
@@ -419,7 +420,7 @@ function social_publish_on(array $post): string
             return (string) (meta($page, 'POST', "/{$id}/threads_publish", ['creation_id' => $p['container']])['id'] ?? '');
         case 'facebook':
             if (isset($p['video'])) {
-                meta($page, 'POST', "/{$id}/video_reels", ['upload_phase' => 'finish', 'video_id' => $p['video'], 'video_state' => 'PUBLISHED', 'description' => $post['caption'], 'is_ai_generated' => true]);
+                meta($page, 'POST', "/{$id}/video_reels", ['upload_phase' => 'finish', 'video_id' => $p['video'], 'video_state' => 'PUBLISHED', 'description' => $post['caption']] + (($post['ai'] ?? true) ? ['is_ai_generated' => true] : []));
                 return $p['video'];
             }
             return (string) (meta($page, 'POST', "/{$id}/feed", ['message' => $post['caption'], 'attached_media' => array_map(fn ($f) => ['media_fbid' => $f], $p['photos'])])['id'] ?? '');
@@ -753,6 +754,7 @@ function social_validate(array $in, int $lateBy): array
     return [
         'id' => $id, 'page' => $page, 'code' => $in['code'], 'kind' => $kind, 'title' => trim((string) ($in['title'] ?? '')),
         'caption' => $caption, 'topic' => trim((string) ($in['topic'] ?? '')), 'files' => $names, 'cover' => $cover['name'] ?? null,
+        'ai' => ($in['ai'] ?? true) !== false, // off only for real footage: the networks then show no AI label
         'sha256' => $sums, 'due_at' => gmdate('c', $due), 'media_key' => bin2hex(random_bytes(16)), 'attempts' => 0, 'created_at' => gmdate('c'),
     ];
 }
@@ -825,7 +827,7 @@ function social_package_view(string $package): array
     foreach ($posts as $page => $post) {
         $has = fn (?string $f): bool => $f !== null && is_file(social_file($post, $f));
         $out[] = social_public($post) + [
-            'name' => SOCIAL_PAGES[$page]['name'], 'caption' => $post['caption'], 'topic' => $post['topic'] ?? '',
+            'name' => SOCIAL_PAGES[$page]['name'], 'ai' => $post['ai'] ?? true, 'caption' => $post['caption'], 'topic' => $post['topic'] ?? '',
             'files' => array_values(array_filter($post['files'], $has)), 'cover' => $has($post['cover'] ?? null) ? $post['cover'] : null,
             'past' => strtotime($post['due_at']) < time(), 'connected' => social_has_token($page), 'unsure' => !empty($post['unsure']),
         ];

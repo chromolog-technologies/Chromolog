@@ -63,6 +63,7 @@ function PagePost({ name, post, onCancel, run, busy }) {
           <p className="whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-4 text-slate-800">{post.caption}</p>
           {post.topic && <p className="mt-2 text-slate-500">Topic: {post.topic}</p>}
         </div>
+        {post.kind === "reel" && post.page !== "linkedin" && <p className="text-slate-500">AI-generated label: {post.ai ? "shown" : "not shown (real footage)"}</p>}
         {post.approved_by && <p className="text-slate-500">Approved by {post.approved_by}</p>}
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" icon={Copy} onClick={copy}>Copy caption</Button>
