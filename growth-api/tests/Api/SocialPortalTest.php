@@ -13,6 +13,7 @@ final class SocialPortalTest extends ApiTestCase
         self::$admin = self::$admin ?: self::signIn(self::ADMIN_EMAIL, self::ADMIN_PASSWORD);
         $this->cron(); // the timer must have run recently for a page to count as ready
         @unlink(self::$socialDir . '/reject');
+        @unlink(self::$socialDir . '/refuse-upload');
         file_put_contents(self::$socialDir . '/requests.log', '');
     }
 
@@ -133,6 +134,46 @@ final class SocialPortalTest extends ApiTestCase
         $post = self::call('GET', "social/posts/{$p}", null, self::$admin)[1]['post']['posts'][0];
         $this->assertStringContainsString('could not use the file', $post['error']);
         $this->assertSame(1, substr_count((string) file_get_contents(self::$workDir . '/mail.log'), "has a problem: {$p}"));
+    }
+
+    private function submitFacebookReel(string $package): string
+    {
+        $video = "\0\0\0\x18ftypmp42 " . str_repeat('test video ', 50000);
+        [$status, $data] = $this->mac('upload', ['id' => "{$package}-facebook", 'name' => 'reel.mp4'], $video, 'PUT');
+        $this->assertSame(200, $status, json_encode($data));
+        [$status, $data] = $this->mac('submit', [], json_encode(['id' => "{$package}-facebook", 'page' => 'facebook', 'code' => 'aaaaaaaa', 'kind' => 'reel', 'title' => 'Test reel',
+            'caption' => 'Caption', 'due_at' => gmdate('c', time() + 5 * 3600), 'files' => [['name' => 'reel.mp4', 'sha256' => hash('sha256', $video)]]]));
+        $this->assertSame(200, $status, json_encode($data));
+        $this->assertSame(200, self::call('POST', "social/posts/{$package}/approve", ['code' => 'aaaaaaaa'], self::$admin)[0]);
+        return $video;
+    }
+
+    private function facebookPost(string $package): array
+    {
+        return json_decode(file_get_contents(self::$workDir . "/social/posts/{$package}-facebook/post.json"), true);
+    }
+
+    public function testAFacebookReelIsSentAsAFile(): void
+    {
+        $p = '2026-01-08-facebook-reel';
+        $video = $this->submitFacebookReel($p);
+        $this->cron();
+        $post = $this->facebookPost($p);
+        $this->assertNull($post['error'] ?? null);
+        $this->assertNotEmpty($post['prepared']['video']);
+        $this->assertStringContainsString($video, $this->sent(), 'The whole file is sent.');
+        $this->assertStringNotContainsString('"finish"', $this->sent(), 'Nothing is public before its time.');
+        self::call('POST', "social/posts/{$p}/cancel", [], self::$admin);
+    }
+
+    public function testFacebooksReasonForRefusingAReelIsShown(): void
+    {
+        touch(self::$socialDir . '/refuse-upload');
+        $p = '2026-01-09-refused-reel';
+        $this->submitFacebookReel($p);
+        $this->cron();
+        $this->assertSame('Facebook answered 422: Request processing failed', $this->facebookPost($p)['error']);
+        self::call('POST', "social/posts/{$p}/cancel", [], self::$admin);
     }
 
     public function testRealFootageIsNotLabelledAsAi(): void

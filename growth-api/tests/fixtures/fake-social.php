@@ -6,6 +6,14 @@ $method = $_SERVER['REQUEST_METHOD'];
 $dir = getenv('FAKE_SOCIAL_DIR');
 file_put_contents("{$dir}/requests.log", "{$method} {$path} " . file_get_contents('php://input') . "\n", FILE_APPEND);
 header('Content-Type: application/json');
+if (str_contains($path, 'rupload.facebook.com')) { // like the real one: the whole file with its size, never an address to fetch
+    $size = strlen(file_get_contents('php://input'));
+    if (is_file("{$dir}/refuse-upload") || isset($_SERVER['HTTP_FILE_URL']) || ($_SERVER['HTTP_OFFSET'] ?? '') !== '0' || (int) ($_SERVER['HTTP_FILE_SIZE'] ?? 0) !== $size) {
+        http_response_code(422);
+        exit(json_encode(['debug_info' => ['retriable' => false, 'type' => 'ProcessingFailedError', 'message' => 'Request processing failed']]));
+    }
+    exit('{"success":true}');
+}
 $answer = match (true) {
     str_ends_with($path, '/me/assigned_instagram_accounts') => ['data' => [['id' => '10', 'username' => 'chromologtechnologies']]],
     str_contains($path, 'graph.threads.com') && str_ends_with($path, '/me') => ['id' => '30', 'username' => 'chromologtechnologies'],

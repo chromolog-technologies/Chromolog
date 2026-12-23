@@ -159,7 +159,8 @@ function social_token(string $page): string
 }
 
 /**
- * One request. $o: query, json, file [path, offset, length] with PUT, headers, auth (Bearer|OAuth|none).
+ * One request. $o: query, json, file [path, offset, length] with PUT, stream (path of a whole file, sent without
+ * loading it into memory), headers, auth (Bearer|OAuth|none).
  * @return array{json: array, headers: array<string, string>}
  */
 function social_http(string $page, string $method, string $url, array $o = []): array
@@ -187,7 +188,11 @@ function social_http(string $page, string $method, string $url, array $o = []): 
             return strlen($line);
         },
     ]);
-    if (isset($o['json'])) {
+    if (isset($o['stream'])) {
+        array_push($headers, 'Content-Type: application/octet-stream', 'Expect:');
+        curl_setopt_array($ch, [CURLOPT_UPLOAD => true, CURLOPT_CUSTOMREQUEST => $method, CURLOPT_TIMEOUT => 280,
+            CURLOPT_INFILE => fopen($o['stream'], 'rb'), CURLOPT_INFILESIZE => filesize($o['stream'])]);
+    } elseif (isset($o['json'])) {
         $headers[] = 'Content-Type: application/json';
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($o['json'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
     } elseif (isset($o['file'])) {
@@ -205,7 +210,8 @@ function social_http(string $page, string $method, string $url, array $o = []): 
     }
     $json = json_decode((string) $body, true);
     if ($status >= 400 || isset($json['error'])) {
-        $e = is_array($json['error'] ?? null) ? $json['error'] : [];
+        // Meta's upload server explains itself in debug_info, not in error.
+        $e = is_array($json['error'] ?? null) ? $json['error'] : (array) ($json['debug_info'] ?? []);
         $msg = $e['error_user_msg'] ?? $e['message'] ?? $json['message'] ?? 'no details';
         $code = $e['code'] ?? null;
         throw new SocialError("{$name} answered {$status}: {$msg}" . ($code !== null ? " (code {$code})" : ''), 502,
@@ -294,7 +300,9 @@ function social_prepare_on(array $post): array
     if ($page === 'facebook') {
         if ($reel) {
             $video = $need(meta($page, 'POST', "/{$id}/video_reels", ['upload_phase' => 'start']), 'video_id');
-            social_http($page, 'POST', "https://rupload.facebook.com/video-upload/v27.0/{$video}", ['auth' => 'OAuth', 'headers' => ["file_url: {$urls[0]}"]]);
+            // Send the file itself. Facebook refuses to fetch reels from a site whose robots.txt restricts anything, and ours does.
+            $path = social_file($post, $post['files'][0]);
+            social_http($page, 'POST', "https://rupload.facebook.com/video-upload/v27.0/{$video}", ['auth' => 'OAuth', 'stream' => $path, 'headers' => ['offset: 0', 'file_size: ' . filesize($path)]]);
             return ['video' => $video];
         }
         return ['photos' => array_map(fn ($u) => $need(meta($page, 'POST', "/{$id}/photos", ['url' => $u, 'published' => false])), $urls)];
